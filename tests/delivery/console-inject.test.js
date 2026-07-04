@@ -39,18 +39,57 @@ describe('buildConsoleInjectScript — console-API injection (no GUI)', () => {
     expect(s).toContain('param([string]$TargetPids)');
   });
 
-  test('emits the canonical resume sequence as console key events', () => {
-    const s = buildConsoleInjectScript('continue', '1');
-    expect(s).toContain('[char]27');  // ESC
-    expect(s).toContain('[char]21');  // Ctrl+U
-    expect(s).toContain('[char]13');  // CR
-    expect(s).toContain("$menu = '1'");
+  test('adds VkKeyScanW and MapVirtualKeyW P/Invoke for full-fidelity keys', () => {
+    const s = buildConsoleInjectScript('continue');
+    expect(s).toContain('VkKeyScanW');
+    expect(s).toContain('MapVirtualKeyW');
+    expect(s).toContain('user32.dll');
+  });
+
+  test('emits full key-DOWN and key-UP records (both bKeyDown states present)', () => {
+    const s = buildConsoleInjectScript('continue');
+    expect(s).toContain('bKeyDown = 1');  // key-down
+    expect(s).toContain('bKeyDown = 0');  // key-up
+  });
+
+  test('emits the state-safe resume sequence as console key events', () => {
+    const s = buildConsoleInjectScript('continue');
+    expect(s).toContain('[char]27');  // ESC UnicodeChar
+    expect(s).toContain('[char]21');  // Ctrl+U UnicodeChar
+    expect(s).toContain('[char]13');  // Enter UnicodeChar
     expect(s).toContain("$text = 'continue'");
   });
 
-  test('honors a custom menu selection and resume text', () => {
+  test('uses a SINGLE ESC by default (no double-ESC rewind-panel hazard)', () => {
+    const s = buildConsoleInjectScript('continue');
+    const escCalls = (s.match(/Send-Esc -Handle \$h/g) || []).length;
+    expect(escCalls).toBe(1);
+    // and never two ESC sends back-to-back
+    expect(s).not.toMatch(/Send-Esc -Handle \$h;[\s\S]{0,60}Send-Esc -Handle \$h/);
+  });
+
+  test('does NOT reference the menu selection char / $menu variable by default', () => {
+    const s = buildConsoleInjectScript('continue', '1');
+    expect(s).not.toContain('$menu');
+  });
+
+  test('Ctrl+U uses LEFT_CTRL_PRESSED (0x0008) and virtual key 0x55', () => {
+    const s = buildConsoleInjectScript('continue');
+    expect(s).toContain('0x0008');  // LEFT_CTRL_PRESSED
+    expect(s).toContain('0x55');    // VK 'U'
+  });
+
+  test('emits Enter as a VK 0x0D pair after the text', () => {
+    const s = buildConsoleInjectScript('continue');
+    expect(s).toContain('0x0D');  // VK_RETURN
+    const textIdx = s.indexOf('Send-Text -Handle $h -Str $text');
+    const enterIdx = s.indexOf('Send-Enter -Handle $h', textIdx < 0 ? 0 : textIdx);
+    expect(textIdx).toBeGreaterThan(-1);
+    expect(enterIdx).toBeGreaterThan(textIdx);
+  });
+
+  test('honors a custom resume text', () => {
     const s = buildConsoleInjectScript('go now', '2');
-    expect(s).toContain("$menu = '2'");
     expect(s).toContain("$text = 'go now'");
   });
 
@@ -64,11 +103,35 @@ describe('buildConsoleInjectScript — console-API injection (no GUI)', () => {
     expect(s).toContain('[uint32]3221225472');
   });
 
-  test('produces no JS-template artifacts (tabs encoded for PowerShell)', () => {
+  test('produces the INJECT status markers', () => {
     const s = buildConsoleInjectScript('continue');
-    // The script string must contain real PowerShell backtick-t, not a broken literal
     expect(s).toContain('INJECT-OK');
+    expect(s).toContain('INJECT-SKIP');
     expect(s).toContain('INJECT-SUMMARY');
+  });
+});
+
+describe('buildConsoleInjectScript — legacyMenuKey (old-CLI rate-limit menu flow)', () => {
+  test('emits the $menu variable and submits the digit when legacyMenuKey is true', () => {
+    const s = buildConsoleInjectScript('continue', '1', { legacyMenuKey: true });
+    expect(s).toContain("$menu = '1'");
+    expect(s).toContain('Send-Text -Handle $h -Str $menu');
+  });
+
+  test('honors a custom menu selection in legacy mode', () => {
+    const s = buildConsoleInjectScript('continue', '2', { legacyMenuKey: true });
+    expect(s).toContain("$menu = '2'");
+  });
+
+  test('legacy flow adds a second ESC after the menu submit', () => {
+    const s = buildConsoleInjectScript('continue', '1', { legacyMenuKey: true });
+    const escCalls = (s.match(/Send-Esc -Handle \$h/g) || []).length;
+    expect(escCalls).toBe(2);
+  });
+
+  test('escapes single quotes in the menu selection', () => {
+    const s = buildConsoleInjectScript('continue', "x'y", { legacyMenuKey: true });
+    expect(s).toContain("$menu = 'x''y'");
   });
 });
 

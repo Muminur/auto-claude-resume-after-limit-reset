@@ -73,7 +73,7 @@ try {
 
 let metricsServer = null;
 
-const VERSION = '1.21.0';
+const VERSION = '1.22.0';
 const HOME_DIR = os.homedir();
 const BASE_DIR = path.join(HOME_DIR, '.claude', 'auto-resume');
 const STATUS_FILE = path.join(BASE_DIR, 'status.json');
@@ -764,13 +764,24 @@ async function sendContinueToTerminals(opts = {}) {
         resumeText,
         log,
         skipTiers: escalateTier ? ['wezterm-cli', 'wt-multi-tab'] : [],
+        verify: getConfigValue('delivery.verifyTranscripts', true),
+        verifyTimeoutMs: getConfigValue('delivery.verifyTimeoutMs', 25000),
       }).then((result) => {
+        // Success = the resume reached >=1 session (result.success). We do NOT reject
+        // on an unconfirmed transcript here: whether the resume truly landed is decided
+        // downstream by verifyResumeByTranscript, which watches the SPECIFIC session's
+        // transcript and is backoff-paced (10/20/40/60s). Rejecting on a delivery-layer
+        // count would make sendWithRetry re-inject `continue` into an already-resumed
+        // session within ~30s. `verified`/`total` are logged for observability only.
         if (result.success) {
-          log('success', `Windows delivery succeeded via ${result.tiersAttempted.join(', ')}`);
+          const vinfo = (result.verified != null && result.total != null)
+            ? ` (verified ${result.verified}/${result.total})` : '';
+          log('success', `Windows delivery succeeded via ${result.tiersAttempted.join(', ')}${vinfo}`);
           resolve();
         } else {
-          log('error', `Windows delivery failed: ${result.error}`);
-          reject(new Error(result.error || 'Windows delivery failed'));
+          const reason = result.error || 'Windows delivery failed';
+          log('error', `Windows delivery failed: ${reason}`);
+          reject(new Error(reason));
         }
       }).catch((err) => {
         log('error', `Windows delivery error: ${err.message}`);

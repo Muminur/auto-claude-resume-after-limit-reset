@@ -117,19 +117,44 @@ foreach ($p in $all) {
 }
 
 /**
- * Build the PowerShell script that attaches to each target console and injects
- * the canonical resume sequence with the same timing as the SendKeys path:
- *   ESC, ESC, <menu>+CR, ESC, ESC, Ctrl+U, <text>+CR
+ * Build the PowerShell script that attaches to each target console and injects a
+ * state-safe resume sequence as full-fidelity console key events.
+ *
+ * Each character is delivered as a key-DOWN + key-UP INPUT_RECORD pair carrying
+ * wVirtualKeyCode (VkKeyScanW low byte), wVirtualScanCode (MapVirtualKeyW) and
+ * SHIFT_PRESSED when the char requires shift — the current native claude.exe TUI
+ * ignores UnicodeChar-only key-down records, so full fidelity is required to
+ * submit text. Chars VkKeyScanW cannot map fall back to a UnicodeChar-only pair.
+ *
+ * Default sequence (per target PID):
+ *   ESC → 300ms → Ctrl+U → 200ms → <text> → 150ms → Enter
+ * A SINGLE ESC is used deliberately: double-ESC opens the rewind panel in current
+ * Claude Code, where the trailing Enter can rewind a conversation.
+ *
+ * `opts.legacyMenuKey` reinstates an approximation of the old rate-limit-menu flow
+ * for legacy CLIs: after the first ESC it types <menu>+Enter, settles, then ESC.
  *
  * @param {string} resumeText
  * @param {string} menuSelection
+ * @param {{legacyMenuKey?: boolean}} [opts]
  * @returns {string} PowerShell script (reads -TargetPids "a,b,c")
  */
-function buildConsoleInjectScript(resumeText, menuSelection = '1') {
+function buildConsoleInjectScript(resumeText, menuSelection = '1', opts = {}) {
   // PowerShell-escape for a single-quoted string literal.
   const esc = (s) => String(s).replace(/'/g, "''");
   const textEsc = esc(resumeText);
   const menuEsc = esc(menuSelection);
+  const legacyMenuKey = !!(opts && opts.legacyMenuKey === true);
+
+  // $menu is defined AND referenced only in the legacy flow — by default the
+  // resume sequence never touches a menu digit (that rate-limit menu is gone).
+  const menuVar = legacyMenuKey ? `$menu = '${menuEsc}'\n` : '';
+  const legacyBlock = legacyMenuKey
+    ? `
+    # Legacy rate-limit menu flow (old CLIs only): pick digit, submit, settle, ESC.
+    Send-Text -Handle $h -Str $menu; Send-Enter -Handle $h; Start-Sleep -Milliseconds 1000
+    Send-Esc -Handle $h; Start-Sleep -Milliseconds 300`
+    : '';
 
   return `
 param([string]$TargetPids)
@@ -142,6 +167,8 @@ public class ARConsoleInject {
   [DllImport("kernel32.dll", SetLastError=true)] public static extern bool FreeConsole();
   [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
   [DllImport("kernel32.dll", SetLastError=true)] public static extern bool CloseHandle(IntPtr h);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern short VkKeyScanW(char ch);
+  [DllImport("user32.dll")] public static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
   [StructLayout(LayoutKind.Explicit)] public struct INPUT_RECORD {
     [FieldOffset(0)] public ushort EventType;
     [FieldOffset(4)] public KEY_EVENT_RECORD KeyEvent;
@@ -154,33 +181,98 @@ public class ARConsoleInject {
 "@
 Add-Type -TypeDefinition $sig
 
-$GENERIC_RW   = [uint32]3221225472   # GENERIC_READ | GENERIC_WRITE (0xC0000000)
+$GENERIC_RW    = [uint32]3221225472   # GENERIC_READ | GENERIC_WRITE (0xC0000000)
 $FILE_SHARE_RW = [uint32]3
 $OPEN_EXISTING = [uint32]3
+$SHIFT_PRESSED     = [uint32]0x0010   # dwControlKeyState: SHIFT is down
+$LEFT_CTRL_PRESSED = [uint32]0x0008   # dwControlKeyState: left CTRL is down
 
-function Send-Chars {
-    param([IntPtr]$Handle, [char[]]$Chars)
-    if ($Chars.Length -eq 0) { return }
-    $records = New-Object 'ARConsoleInject+INPUT_RECORD[]' ($Chars.Length)
-    for ($i = 0; $i -lt $Chars.Length; $i++) {
-        $rec = New-Object ARConsoleInject+INPUT_RECORD
-        $rec.EventType = 1
-        $ke = New-Object ARConsoleInject+KEY_EVENT_RECORD
-        $ke.bKeyDown = 1
-        $ke.wRepeatCount = 1
-        $ke.UnicodeChar = $Chars[$i]
-        $rec.KeyEvent = $ke
-        $records[$i] = $rec
-    }
-    $written = 0
-    [void][ARConsoleInject]::WriteConsoleInputW($Handle, $records, [uint32]$records.Length, [ref]$written)
+# Append a key-DOWN and key-UP INPUT_RECORD pair for one key to $List.
+function Add-KeyPair {
+    param($List, [uint16]$Vk, [uint16]$Scan, [char]$Ch, [uint32]$CtrlState)
+    $down = New-Object ARConsoleInject+INPUT_RECORD
+    $down.EventType = 1
+    $kd = New-Object ARConsoleInject+KEY_EVENT_RECORD
+    $kd.bKeyDown = 1
+    $kd.wRepeatCount = 1
+    $kd.wVirtualKeyCode = $Vk
+    $kd.wVirtualScanCode = $Scan
+    $kd.UnicodeChar = $Ch
+    $kd.dwControlKeyState = $CtrlState
+    $down.KeyEvent = $kd
+    $List.Add($down)
+
+    $up = New-Object ARConsoleInject+INPUT_RECORD
+    $up.EventType = 1
+    $ku = New-Object ARConsoleInject+KEY_EVENT_RECORD
+    $ku.bKeyDown = 0
+    $ku.wRepeatCount = 1
+    $ku.wVirtualKeyCode = $Vk
+    $ku.wVirtualScanCode = $Scan
+    $ku.UnicodeChar = $Ch
+    $ku.dwControlKeyState = $CtrlState
+    $up.KeyEvent = $ku
+    $List.Add($up)
 }
 
-$ESC = [char]27
-$CTRLU = [char]21
-$CR = [char]13
-$menu = '${menuEsc}'
-$text = '${textEsc}'
+# Append a full-fidelity down/up pair for a text char, deriving VK/scan/shift from
+# the active keyboard layout. Chars with no mapping fall back to UnicodeChar-only.
+function Add-CharPair {
+    param($List, [char]$Ch)
+    $vkRaw = [ARConsoleInject]::VkKeyScanW($Ch)
+    if ($vkRaw -eq -1) {
+        Add-KeyPair -List $List -Vk ([uint16]0) -Scan ([uint16]0) -Ch $Ch -CtrlState ([uint32]0)
+        return
+    }
+    $vk = [uint16]($vkRaw -band 0xFF)
+    $shiftState = ($vkRaw -shr 8) -band 0xFF
+    $ctrl = [uint32]0
+    if (($shiftState -band 1) -ne 0) { $ctrl = $SHIFT_PRESSED }
+    $scan = [uint16][ARConsoleInject]::MapVirtualKeyW([uint32]$vk, [uint32]0)
+    Add-KeyPair -List $List -Vk $vk -Scan $scan -Ch $Ch -CtrlState $ctrl
+}
+
+# Flush a record list to the console input buffer in one WriteConsoleInput call.
+function Send-Records {
+    param([IntPtr]$Handle, $List)
+    if ($List.Count -eq 0) { return }
+    $arr = $List.ToArray()
+    $written = 0
+    [void][ARConsoleInject]::WriteConsoleInputW($Handle, $arr, [uint32]$arr.Length, [ref]$written)
+}
+
+function Send-Esc {
+    param([IntPtr]$Handle)
+    $scan = [uint16][ARConsoleInject]::MapVirtualKeyW([uint32]0x1B, [uint32]0)
+    $list = New-Object 'System.Collections.Generic.List[ARConsoleInject+INPUT_RECORD]'
+    Add-KeyPair -List $list -Vk ([uint16]0x1B) -Scan $scan -Ch ([char]27) -CtrlState ([uint32]0)
+    Send-Records -Handle $Handle -List $list
+}
+
+function Send-Enter {
+    param([IntPtr]$Handle)
+    $scan = [uint16][ARConsoleInject]::MapVirtualKeyW([uint32]0x0D, [uint32]0)
+    $list = New-Object 'System.Collections.Generic.List[ARConsoleInject+INPUT_RECORD]'
+    Add-KeyPair -List $list -Vk ([uint16]0x0D) -Scan $scan -Ch ([char]13) -CtrlState ([uint32]0)
+    Send-Records -Handle $Handle -List $list
+}
+
+function Send-CtrlU {
+    param([IntPtr]$Handle)
+    $scan = [uint16][ARConsoleInject]::MapVirtualKeyW([uint32]0x55, [uint32]0)
+    $list = New-Object 'System.Collections.Generic.List[ARConsoleInject+INPUT_RECORD]'
+    Add-KeyPair -List $list -Vk ([uint16]0x55) -Scan $scan -Ch ([char]21) -CtrlState $LEFT_CTRL_PRESSED
+    Send-Records -Handle $Handle -List $list
+}
+
+function Send-Text {
+    param([IntPtr]$Handle, [string]$Str)
+    $list = New-Object 'System.Collections.Generic.List[ARConsoleInject+INPUT_RECORD]'
+    foreach ($c in $Str.ToCharArray()) { Add-CharPair -List $list -Ch $c }
+    Send-Records -Handle $Handle -List $list
+}
+
+${menuVar}$text = '${textEsc}'
 
 $pids = @()
 foreach ($x in ($TargetPids -split ',')) { $t = $x.Trim(); if ($t -ne '') { $pids += [uint32]$t } }
@@ -198,14 +290,13 @@ foreach ($targetPid in $pids) {
         [void][ARConsoleInject]::FreeConsole()
         continue
     }
-    # Canonical resume sequence with the same pacing as the GUI keystroke path.
-    Send-Chars -Handle $h -Chars @($ESC); Start-Sleep -Milliseconds 500
-    Send-Chars -Handle $h -Chars @($ESC); Start-Sleep -Milliseconds 300
-    Send-Chars -Handle $h -Chars ($menu.ToCharArray() + $CR); Start-Sleep -Milliseconds 1000
-    Send-Chars -Handle $h -Chars @($ESC); Start-Sleep -Milliseconds 500
-    Send-Chars -Handle $h -Chars @($ESC); Start-Sleep -Milliseconds 300
-    Send-Chars -Handle $h -Chars @($CTRLU); Start-Sleep -Milliseconds 200
-    Send-Chars -Handle $h -Chars ($text.ToCharArray() + $CR)
+    # State-safe resume sequence. A SINGLE ESC — never double: double-ESC opens the
+    # rewind panel in current Claude Code and the trailing Enter can rewind the
+    # conversation. Ctrl+U clears the line, then the prompt is typed and submitted.
+    Send-Esc -Handle $h; Start-Sleep -Milliseconds 300${legacyBlock}
+    Send-CtrlU -Handle $h; Start-Sleep -Milliseconds 200
+    Send-Text -Handle $h -Str $text; Start-Sleep -Milliseconds 150
+    Send-Enter -Handle $h
     [void][ARConsoleInject]::CloseHandle($h)
     [void][ARConsoleInject]::FreeConsole()
     $delivered++
@@ -248,11 +339,13 @@ function runPowerShell(script, timeout = 60000, extraArgs = []) {
  * @param {string} [opts.menuSelection='1']
  * @param {Function} [opts.log]
  * @param {number[]} [opts.pids] - explicit target PIDs (skips discovery; for tests)
+ * @param {boolean} [opts.legacyMenuKey=false] - reinstate the old rate-limit-menu flow
  * @returns {Promise<{success:boolean, delivered:number, total:number, pids:number[]}>}
  */
 async function deliverResumeViaConsole(opts = {}) {
   const resumeText = opts.resumeText || 'continue';
   const menuSelection = opts.menuSelection || '1';
+  const legacyMenuKey = opts.legacyMenuKey === true;
   const log = opts.log || (() => {});
 
   let targets = opts.pids;
@@ -264,7 +357,7 @@ async function deliverResumeViaConsole(opts = {}) {
     return { success: false, delivered: 0, total: 0, pids: [] };
   }
 
-  const script = buildConsoleInjectScript(resumeText, menuSelection);
+  const script = buildConsoleInjectScript(resumeText, menuSelection, { legacyMenuKey });
   let delivered = 0;
   try {
     const { stdout } = await runPowerShell(script, 60000, ['-TargetPids', targets.join(',')]);

@@ -87,3 +87,43 @@ describe('buildWindowsKeystrokeScript — multi-terminal delivery', () => {
     expect(s1).toContain('$knownTerminals -contains $ancestor.Name');
   });
 });
+
+describe('windows-delivery — closed-loop verification wiring', () => {
+  let src;
+
+  beforeAll(() => {
+    src = fs.readFileSync(
+      path.join(__dirname, '..', '..', 'src', 'delivery', 'windows-delivery.js'),
+      'utf8'
+    );
+  });
+
+  test('imports the proof-of-arrival verifier', () => {
+    expect(src).toContain("require('./delivery-verifier')");
+    expect(src).toContain('snapshotTranscripts');
+    expect(src).toContain('waitForLandedResumes');
+  });
+
+  test('snapshots transcripts BEFORE injecting (baseline precedes send)', () => {
+    const snapIdx = src.indexOf('snapshotTranscripts(projectsDir)');
+    const injectIdx = src.indexOf('deliverResumeViaConsole({ resumeText, menuSelection, log })');
+    expect(snapIdx).toBeGreaterThan(-1);
+    expect(injectIdx).toBeGreaterThan(-1);
+    expect(snapIdx).toBeLessThan(injectIdx);
+  });
+
+  test('escalates to the GUI fallback chain only when injection reached zero sessions', () => {
+    expect(src).toContain('escalating to GUI fallback');
+    expect(src).toContain('runFallbackTiers');
+    // Happy path returns before fallback, so escalation is gated behind delivered===0.
+    expect(src).toContain('if (res.delivered > 0)');
+  });
+
+  test('success is delivery-based (advisory verification never gates the happy path)', () => {
+    // Reaching >=1 session via console injection IS success — labelled distinctly.
+    expect(src).toContain('console-inject(${res.delivered}/${total})');
+    // Transcript verification on the zero-delivery path is advisory (guarded by verify).
+    expect(src).toContain('Advisory');
+    expect(src).toContain('if (verify)');
+  });
+});

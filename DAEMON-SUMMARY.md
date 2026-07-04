@@ -30,10 +30,13 @@ Writes reset time to ~/.claude/auto-resume/status.json
 Background daemon counts down to reset time
         |
 After reset + 10s safety delay:
-  -> Tiered delivery: tmux send-keys > PTY write > xdotool (auto-detected)
+  -> Tiered delivery (auto-detected per platform):
+       Windows: console-input injection (AttachConsole + WriteConsoleInput,
+                full-fidelity key events) > WezTerm CLI > HWND enum > SendKeys
+       Linux/macOS: tmux send-keys > PTY/TTY write > xdotool
   -> Sends: Escape -> Ctrl+U -> "continue" -> Enter
         |
-Active verification: reads transcript to confirm resume succeeded
+Active verification: reads the session's transcript to confirm resume succeeded
         |
 Claude Code resumes automatically
 ```

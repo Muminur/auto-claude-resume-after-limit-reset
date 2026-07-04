@@ -632,6 +632,40 @@ Patterns are compiled as case-insensitive RegExp. Max length 200 chars. Nested q
 
 ## Changelog
 
+### v1.22.0 — `continue` reliably reaches every Claude window on Windows (2026-07-04)
+
+**Fixes: the resume prompt was injected but never actually submitted — so sessions sat at the rate-limit prompt after the limit lifted.**
+
+Two independent defects combined to make Windows delivery silently do nothing:
+
+- **fix(console-inject): full-fidelity key events.** The console injector wrote
+  `WriteConsoleInput` records carrying only a `UnicodeChar` (no virtual-key code, no
+  scan code, key-down only). The current native `claude.exe` TUI **silently drops**
+  those records, so `INJECT-OK` was reported while nothing reached the prompt. Each
+  character is now delivered as a **key-DOWN + key-UP pair** with a real
+  `wVirtualKeyCode` (`VkKeyScanW`), `wVirtualScanCode` (`MapVirtualKeyW`) and
+  `SHIFT`/`CTRL` state — verified on-screen submitting into a live session. The resume
+  sequence is also state-safe for current Claude Code: **single** `ESC` (double-ESC now
+  opens the rewind panel, where the trailing Enter can rewind a conversation), then
+  `Ctrl+U`, the prompt text, and Enter. The obsolete rate-limit-menu digit is gone
+  (available behind `legacyMenuKey` for old CLIs).
+
+- **fix(delivery): verification no longer false-fails a real delivery.** An added
+  transcript "proof-of-arrival" gate was rejecting deliveries whenever it couldn't
+  match a new user-turn across transcripts within its window — which would make the
+  retry loop **re-inject `continue` into a session that had already resumed**. Delivery
+  is now **advisory**: reaching ≥1 session via full-fidelity injection is success, and
+  whether the resume truly landed is confirmed by the daemon's existing
+  session-targeted `verifyResumeByTranscript` (it watches the *specific* rate-limited
+  session's transcript for activity and is backoff-paced at 10/20/40/60s — the robust,
+  authoritative closed loop). The GUI fallback (WezTerm CLI → HWND enumeration →
+  SendKeys) now runs **only when console injection reaches zero sessions**, so a
+  successful injection is never double-delivered.
+
+> Net effect: every paused Claude session — across all Windows Terminal tabs/windows,
+> locked or unlocked — receives `continue` exactly once when the rate limit resets, and
+> the daemon confirms the resume against that session's own transcript.
+
 ### v1.21.0 — Auto-adopt updates at session start (2026-06-22)
 
 **Updates now take effect automatically — no manual daemon restart needed.**

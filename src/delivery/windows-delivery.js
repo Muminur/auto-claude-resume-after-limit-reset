@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { deliverResumeViaConsole, discoverClaudeConsolePids } = require('./console-inject');
+const { snapshotTranscripts, waitForLandedResumes } = require('./delivery-verifier');
 
 /**
  * Locate the wezterm executable on Windows.
@@ -768,6 +769,60 @@ async function tryPowerShellKeystroke(resumeText, log) {
 }
 
 /**
+ * Run the GUI fallback delivery chain in order: WezTerm CLI → HWND window
+ * enumeration → legacy process-walk SendKeys. Honors skipTiers exactly as the
+ * primary path does. Returns two views of what happened:
+ *   - methods:   tiers that reported their OWN success (today's semantics)
+ *   - attempted: tiers that were actually invoked (for the escalation trail in
+ *                the verified path, where success is judged by proof-of-arrival
+ *                rather than a tier's self-reported boolean)
+ *
+ * @returns {Promise<{methods:string[], attempted:string[], reachedAnyWindow:boolean}>}
+ */
+async function runFallbackTiers(resumeText, log, skipTiers, titlePattern) {
+  const methods = [];
+  const attempted = [];
+  let reachedAnyWindow = false;
+
+  // FALLBACK 1: WezTerm CLI (only reached if console injection delivered nothing).
+  if (!skipTiers.includes('wezterm-cli')) {
+    attempted.push('wezterm-cli');
+    try {
+      const ok = await tryWeztermCli(resumeText, log);
+      if (ok) methods.push('wezterm-cli');
+    } catch (err) {
+      log('debug', `WezTerm CLI error: ${err.message}`);
+    }
+  }
+
+  // FALLBACK 2: HWND window enumeration (focus-based; works only when the caller
+  // already holds foreground — generally not the daemon, hence fallback-only).
+  if (!skipTiers.includes('window-enum')) {
+    attempted.push('window-enum');
+    try {
+      const res = await tryWindowEnumeration(resumeText, log, { titlePattern });
+      if (res.total > 0) reachedAnyWindow = true;
+      if (res.delivered > 0) methods.push('window-enum');
+    } catch (err) {
+      log('debug', `Window-enum error: ${err.message}`);
+    }
+  }
+
+  // FALLBACK 3: legacy process-walk SendKeys — only when nothing else reached a window.
+  if (!methods.length && !reachedAnyWindow) {
+    attempted.push('powershell-sendkeys');
+    try {
+      const ok = await tryPowerShellKeystroke(resumeText, log);
+      if (ok) methods.push('powershell-sendkeys');
+    } catch (err) {
+      log('debug', `PowerShell keystroke error: ${err.message}`);
+    }
+  }
+
+  return { methods, attempted, reachedAnyWindow };
+}
+
+/**
  * Deliver the resume sequence to every Claude Code session on Windows.
  *
  * PRIMARY: console-input injection (AttachConsole + WriteConsoleInput) into each
@@ -777,11 +832,25 @@ async function tryPowerShellKeystroke(resumeText, log) {
  * console API never touches the secure desktop), it reaches every Windows
  * Terminal ConPTY session, and it is AMSI-clean. See `console-inject.js`.
  *
- * FALLBACK (only when injection delivered to ZERO sessions — e.g. no Claude PID
- * found, or a terminal not backed by a Windows console): WezTerm CLI, then HWND
- * window enumeration, then the legacy process-walk SendKeys. These run only as a
- * fallback because WezTerm/WT are also ConPTY-backed, so running them alongside
- * console injection would deliver `continue` twice into the same session.
+ * SUCCESS = the resume reached >=1 session. Full-fidelity console injection is the
+ * proven delivery mechanism (its key events submit the prompt on-screen), so a
+ * `delivered > 0` result IS success. Whether the resume then truly lands is the job
+ * of the DAEMON's session-targeted verifier (`verifyResumeByTranscript`), which
+ * watches the specific rate-limited session's transcript for activity and is
+ * backoff-paced — the authoritative closed loop. We do NOT gate success on a
+ * delivery-layer transcript match: it demands an exact user-turn text match across
+ * all transcripts, is false-negative prone, and gating on it would make the daemon
+ * re-inject `continue` into an already-resumed session (a re-injection storm).
+ *
+ * FALLBACK runs ONLY when console injection reached ZERO sessions — WezTerm CLI,
+ * then HWND window enumeration, then legacy process-walk SendKeys. It is skipped
+ * whenever injection delivered to >=1 session, because WezTerm/WT are also
+ * ConPTY-backed and escalating would deliver `continue` twice into the same session.
+ *
+ * VERIFICATION here is ADVISORY only: when `verify` is on and injection reached zero
+ * sessions, we briefly diff transcripts (`delivery-verifier.js`) for an observability
+ * `verified` count and as a positive signal if a fallback tier delivered silently. It
+ * never fails an otherwise-successful delivery.
  *
  * @param {Object} opts
  * @param {string} [opts.resumeText='continue']
@@ -790,7 +859,11 @@ async function tryPowerShellKeystroke(resumeText, log) {
  * @param {string[]} [opts.skipTiers=[]] - Tier names to skip (e.g. on retry escalation)
  * @param {boolean} [opts.dryRun=false] - discover + log target sessions, send nothing
  * @param {string} [opts.titlePattern] - override the Claude window-title heuristic (fallback path)
- * @returns {Promise<{success: boolean, method: string|null, error: string|null, targets?: Array}>}
+ * @param {boolean} [opts.verify=true] - run advisory transcript observability on the zero-delivery fallback path
+ * @param {string} [opts.projectsDir] - ~/.claude/projects (transcript root for advisory verification)
+ * @param {number} [opts.verifyTimeoutMs=25000] - accepted for back-compat (verification is no longer a gate)
+ * @param {number} [opts.fallbackVerifyTimeoutMs=15000] - advisory post-fallback observability budget
+ * @returns {Promise<{success: boolean, method: string|null, error: string|null, verified: number|null, total: number, targets?: Array}>}
  */
 async function deliverResumeWindows(opts = {}) {
   const resumeText = opts.resumeText || 'continue';
@@ -799,6 +872,10 @@ async function deliverResumeWindows(opts = {}) {
   const skipTiers = opts.skipTiers || [];
   const dryRun = !!opts.dryRun;
   const titlePattern = opts.titlePattern;
+  const verify = opts.verify !== false; // default true
+  const projectsDir = opts.projectsDir || path.join(os.homedir(), '.claude', 'projects');
+  const verifyTimeoutMs = opts.verifyTimeoutMs || 25000;
+  const fallbackVerifyTimeoutMs = opts.fallbackVerifyTimeoutMs || 15000;
 
   // Dry-run: report the Claude sessions that WOULD receive injection (plus the
   // windows the GUI fallback would target). Never sends anything — the safe way
@@ -818,68 +895,83 @@ async function deliverResumeWindows(opts = {}) {
     };
   }
 
-  const methods = [];
+  // Baseline the transcripts BEFORE injecting so verification only ever sees the
+  // bytes appended after this moment — a pre-existing "continue" can't false-positive.
+  const snapshot = snapshotTranscripts(projectsDir);
+  const sentAt = Date.now();
 
   // PRIMARY: console-input injection into every Claude session.
+  let res = { delivered: 0, total: 0 };
   if (!skipTiers.includes('console-inject')) {
     try {
-      const res = await deliverResumeViaConsole({ resumeText, menuSelection, log });
-      if (res.delivered > 0) {
-        return {
-          success: true,
-          method: `console-inject(${res.delivered}/${res.total})`,
-          error: null,
-        };
-      }
-      log('debug', 'Console injection delivered to 0 sessions; trying GUI fallback');
+      res = await deliverResumeViaConsole({ resumeText, menuSelection, log });
     } catch (err) {
       log('debug', `Console injection error: ${err.message}`);
+      res = { delivered: 0, total: 0 };
     }
   } else {
     log('debug', 'Skipping console injection (tier escalation)');
   }
+  const total = res.total || 0;
 
-  // FALLBACK 1: WezTerm CLI (only reached if console injection delivered nothing).
-  if (!skipTiers.includes('wezterm-cli')) {
-    try {
-      const ok = await tryWeztermCli(resumeText, log);
-      if (ok) methods.push('wezterm-cli');
-    } catch (err) {
-      log('debug', `WezTerm CLI error: ${err.message}`);
-    }
+  // HAPPY PATH: full-fidelity console injection reached >=1 session — that IS success.
+  //
+  // Injection is the proven delivery mechanism: full-fidelity key events (VK + scan +
+  // down/up pairs) submit the prompt, verified on-screen against a live claude.exe.
+  // Whether the resume then actually lands is confirmed by the DAEMON's own
+  // verifyResumeByTranscript, which polls the SPECIFIC rate-limited session's
+  // transcript for activity (a session-targeted "grew" check) and is backoff-paced.
+  // That is the authoritative closed loop.
+  //
+  // We deliberately do NOT gate success on a delivery-layer transcript match here:
+  //   - it demands an exact user-turn text match across ALL transcripts and is
+  //     false-negative prone (e.g. it never fires for a session with no fresh
+  //     activity), and
+  //   - gating + rejecting would make the daemon's sendWithRetry re-inject `continue`
+  //     into a session that already resumed (a re-injection storm).
+  // We also do NOT run the GUI fallback on this path: WezTerm/WT are ConPTY-backed
+  // too, so escalating after a successful console injection would double-deliver.
+  // `verified` is left null: measuring it would only delay the daemon's own
+  // verification with no control-flow benefit.
+  if (res.delivered > 0) {
+    return {
+      success: true,
+      method: `console-inject(${res.delivered}/${total})`,
+      verified: null,
+      total,
+      error: null,
+    };
   }
 
-  // FALLBACK 2: HWND window enumeration (focus-based; works only when the caller
-  // already holds foreground — generally not the daemon, hence fallback-only).
-  let reachedAnyWindow = false;
-  if (!skipTiers.includes('window-enum')) {
-    try {
-      const res = await tryWindowEnumeration(resumeText, log, { titlePattern });
-      if (res.total > 0) reachedAnyWindow = true;
-      if (res.delivered > 0) methods.push('window-enum');
-    } catch (err) {
-      log('debug', `Window-enum error: ${err.message}`);
-    }
+  // ZERO sessions injected → escalate to the GUI fallback chain (WezTerm CLI → HWND
+  // window enumeration → legacy SendKeys). Escalation is safe here precisely because
+  // console injection reached NOTHING, so there is no session to double-deliver into.
+  log('debug', 'Console injection reached 0 sessions; escalating to GUI fallback');
+  const attempted = [];
+  if (!skipTiers.includes('console-inject')) attempted.push('console-inject');
+  const fb = await runFallbackTiers(resumeText, log, skipTiers, titlePattern);
+  attempted.push(...fb.attempted);
+  const anyFallbackDelivered = fb.methods.length > 0;
+
+  // Advisory (never gates a positive result): when verify is on, give transcripts a
+  // brief window to surface a landed resume — used only for the `verified` count and
+  // as a positive signal if a fallback tier delivered without self-reporting.
+  let landed = 0;
+  if (verify) {
+    const r = await waitForLandedResumes({
+      projectsDir, snapshot, resumeText, sentAt,
+      expected: total || 1, timeoutMs: fallbackVerifyTimeoutMs,
+    });
+    landed = r.landed;
   }
 
-  // FALLBACK 3: legacy process-walk SendKeys — only when nothing else reached a window.
-  if (!methods.length && !reachedAnyWindow) {
-    try {
-      const ok = await tryPowerShellKeystroke(resumeText, log);
-      if (ok) methods.push('powershell-sendkeys');
-    } catch (err) {
-      log('debug', `PowerShell keystroke error: ${err.message}`);
-    }
-  }
-
-  if (methods.length) {
-    return { success: true, method: methods.join('+'), error: null };
-  }
-
+  const success = anyFallbackDelivered || landed > 0;
   return {
-    success: false,
-    method: null,
-    error: 'All Windows delivery strategies failed',
+    success,
+    method: `${attempted.join('+')}(verified ${landed}/${total})`,
+    verified: verify ? landed : null,
+    total,
+    error: success ? null : 'All Windows delivery strategies failed',
   };
 }
 

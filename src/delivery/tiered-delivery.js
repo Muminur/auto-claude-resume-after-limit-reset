@@ -32,17 +32,30 @@ async function deliverResume(opts = {}) {
     xdotoolFallback = null,
     skipTiers = [],
     _discoverer = discoverAllClaudeProcesses,
+    verify,
+    projectsDir,
+    verifyTimeoutMs,
+    fallbackVerifyTimeoutMs,
   } = opts;
 
-  // Windows: use dedicated Windows delivery (WezTerm CLI → PowerShell window targeting)
+  // Windows: use dedicated Windows delivery (console injection → verify → GUI fallback)
   if (os.platform() === 'win32') {
     const tiersAttempted = [TIER.WINDOWS];
-    const result = await deliverResumeWindows({ resumeText, log, skipTiers });
+    // Forward closed-loop verification opts only when the caller set them, so
+    // windows-delivery keeps its own defaults otherwise.
+    const winOpts = { resumeText, log, skipTiers };
+    if (verify !== undefined) winOpts.verify = verify;
+    if (projectsDir !== undefined) winOpts.projectsDir = projectsDir;
+    if (verifyTimeoutMs !== undefined) winOpts.verifyTimeoutMs = verifyTimeoutMs;
+    if (fallbackVerifyTimeoutMs !== undefined) winOpts.fallbackVerifyTimeoutMs = fallbackVerifyTimeoutMs;
+    const result = await deliverResumeWindows(winOpts);
     return {
       success: result.success,
       tiersAttempted,
       targets: [],
       error: result.error,
+      verified: result.verified,
+      total: result.total,
     };
   }
 
