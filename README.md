@@ -632,6 +632,22 @@ Patterns are compiled as case-insensitive RegExp. Max length 200 chars. Nested q
 
 ## Changelog
 
+### v1.22.1 — Retry busy sessions so no tab is missed (2026-07-04)
+
+**Fixes: a Claude tab that was busy when the daemon fired got skipped — "delivered to the first tabs but not the busy one".**
+
+A Claude session that is actively generating (not idle at the prompt) rejects
+`AttachConsole` with `ERROR_ACCESS_DENIED (5)`. The injector emitted `INJECT-SKIP`
+for that PID and moved on, so any busy tab in the target set was silently missed
+while idle tabs delivered fine.
+
+- **fix(console-inject):** `deliverResumeViaConsole` now re-targets **only the
+  still-missed PIDs** across several passes with backoff (default 6 attempts, 2.5s
+  apart). Idle sessions land on the first pass; a transiently busy tab lands on a
+  later pass once it returns to the prompt. A PID that already reported `INJECT-OK`
+  is never re-injected, so no session is ever double-delivered. The result now
+  reports `deliveredPids` / `missedPids` for observability.
+
 ### v1.22.0 — `continue` reliably reaches every Claude window on Windows (2026-07-04)
 
 **Fixes: the resume prompt was injected but never actually submitted — so sessions sat at the rate-limit prompt after the limit lifted.**

@@ -330,9 +330,19 @@ function runPowerShell(script, timeout = 60000, extraArgs = []) {
   });
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 /**
  * Deliver the resume sequence to every running Claude session via console
  * injection. Works from the background daemon, locked or unlocked.
+ *
+ * Resilient to BUSY sessions: a Claude session that is actively generating (not
+ * idle at the prompt) rejects `AttachConsole` with ERROR_ACCESS_DENIED (5), so a
+ * single pass would silently miss it — the cause of "delivered to the first tabs
+ * but not the busy one". We therefore re-target ONLY the still-missed PIDs across a
+ * few attempts with backoff: idle sessions land on attempt 1, and a transiently
+ * busy tab lands on a later attempt once it returns to the prompt. A PID that
+ * already reported `INJECT-OK` is never re-injected, so no session is double-delivered.
  *
  * @param {Object} opts
  * @param {string} [opts.resumeText='continue']
@@ -340,13 +350,18 @@ function runPowerShell(script, timeout = 60000, extraArgs = []) {
  * @param {Function} [opts.log]
  * @param {number[]} [opts.pids] - explicit target PIDs (skips discovery; for tests)
  * @param {boolean} [opts.legacyMenuKey=false] - reinstate the old rate-limit-menu flow
- * @returns {Promise<{success:boolean, delivered:number, total:number, pids:number[]}>}
+ * @param {number} [opts.maxAttempts=6] - passes over the still-missed PIDs (busy → retry)
+ * @param {number} [opts.retryDelayMs=2500] - backoff between passes (a busy tab needs time to idle)
+ * @param {Function} [opts._run] - injectable PS runner (pids)=>Promise<{stdout}>; for tests
+ * @returns {Promise<{success:boolean, delivered:number, total:number, pids:number[], deliveredPids:number[], missedPids:number[]}>}
  */
 async function deliverResumeViaConsole(opts = {}) {
   const resumeText = opts.resumeText || 'continue';
   const menuSelection = opts.menuSelection || '1';
   const legacyMenuKey = opts.legacyMenuKey === true;
   const log = opts.log || (() => {});
+  const maxAttempts = opts.maxAttempts != null ? opts.maxAttempts : 6;
+  const retryDelayMs = opts.retryDelayMs != null ? opts.retryDelayMs : 2500;
 
   let targets = opts.pids;
   if (!targets) {
@@ -354,30 +369,65 @@ async function deliverResumeViaConsole(opts = {}) {
   }
   if (!targets.length) {
     log('debug', 'No Claude console PIDs found for injection');
-    return { success: false, delivered: 0, total: 0, pids: [] };
+    return { success: false, delivered: 0, total: 0, pids: [], deliveredPids: [], missedPids: [] };
   }
 
-  const script = buildConsoleInjectScript(resumeText, menuSelection, { legacyMenuKey });
-  let delivered = 0;
-  try {
-    const { stdout } = await runPowerShell(script, 60000, ['-TargetPids', targets.join(',')]);
+  // Injectable runner so tests can drive the retry logic without spawning PowerShell.
+  const run = opts._run || ((pids) => runPowerShell(
+    buildConsoleInjectScript(resumeText, menuSelection, { legacyMenuKey }),
+    60000,
+    ['-TargetPids', pids.join(',')]
+  ));
+
+  const total = targets.length;
+  const deliveredPids = new Set();
+  const lastReason = new Map();
+  let remaining = targets.slice();
+
+  for (let attempt = 1; attempt <= maxAttempts && remaining.length; attempt++) {
+    if (attempt > 1) {
+      log('debug', `Console injection retry ${attempt}/${maxAttempts} for ${remaining.length} still-busy PID(s): ${remaining.join(', ')}`);
+      await sleep(retryDelayMs);
+    }
+    let stdout = '';
+    try {
+      ({ stdout } = await run(remaining));
+    } catch (err) {
+      log('warning', `Console injection attempt ${attempt} failed: ${err.message}`);
+      continue; // keep the same `remaining` and retry
+    }
     for (const line of (stdout || '').split(/\r?\n/)) {
       const t = line.trim();
       if (t.startsWith('INJECT-OK\t')) {
-        delivered++;
-        log('success', `Injected resume into console of PID ${t.split('\t')[1]}`);
+        const pid = parseInt(t.split('\t')[1], 10);
+        if (Number.isInteger(pid) && !deliveredPids.has(pid)) {
+          deliveredPids.add(pid);
+          log('success', `Injected resume into console of PID ${pid}`);
+        }
       } else if (t.startsWith('INJECT-SKIP\t')) {
         const [, pid, reason] = t.split('\t');
-        log('warning', `Console injection skipped for PID ${pid}: ${reason}`);
+        const n = parseInt(pid, 10);
+        if (Number.isInteger(n)) lastReason.set(n, reason);
       }
     }
-  } catch (err) {
-    log('warning', `Console injection failed: ${err.message}`);
-    return { success: false, delivered: 0, total: targets.length, pids: targets };
+    // Re-target only PIDs that have NOT yet been delivered (never re-inject a hit).
+    remaining = targets.filter((p) => !deliveredPids.has(p));
   }
 
-  log('info', `Console injection: delivered=${delivered}/${targets.length}`);
-  return { success: delivered > 0, delivered, total: targets.length, pids: targets };
+  const missedPids = remaining;
+  for (const pid of missedPids) {
+    log('warning', `Console injection could not reach PID ${pid} after ${maxAttempts} attempts: ${lastReason.get(pid) || 'unknown'} (session busy?)`);
+  }
+  const delivered = deliveredPids.size;
+  log('info', `Console injection: delivered=${delivered}/${total}${missedPids.length ? ` (missed ${missedPids.join(', ')})` : ''}`);
+  return {
+    success: delivered > 0,
+    delivered,
+    total,
+    pids: targets,
+    deliveredPids: [...deliveredPids],
+    missedPids,
+  };
 }
 
 module.exports = {

@@ -150,7 +150,78 @@ describe('deliverResumeViaConsole — explicit PID (no live sessions touched)', 
 
   test('returns delivered=0 with empty PID list without spawning PowerShell', async () => {
     const res = await deliverResumeViaConsole({ pids: [], resumeText: 'continue' });
-    expect(res).toEqual({ success: false, delivered: 0, total: 0, pids: [] });
+    expect(res).toEqual({ success: false, delivered: 0, total: 0, pids: [], deliveredPids: [], missedPids: [] });
+  });
+});
+
+describe('deliverResumeViaConsole — busy-session retry (attach-failed-5 recovery)', () => {
+  const ok = (pid) => `INJECT-OK\t${pid}`;
+  const skip = (pid, reason = 'attach-failed-5') => `INJECT-SKIP\t${pid}\t${reason}`;
+
+  test('a busy PID that attach-fails once is retried and delivered on the next pass', async () => {
+    const calls = [];
+    // Pass 1: busy (attach-failed-5). Pass 2: idle now → INJECT-OK.
+    const _run = jest.fn(async (pids) => {
+      calls.push(pids.slice());
+      const attempt = calls.length;
+      return { stdout: attempt === 1 ? skip(15024) : ok(15024) };
+    });
+
+    const res = await deliverResumeViaConsole({
+      pids: [15024], resumeText: 'continue', maxAttempts: 4, retryDelayMs: 0, _run,
+    });
+
+    expect(res.delivered).toBe(1);
+    expect(res.success).toBe(true);
+    expect(res.missedPids).toEqual([]);
+    expect(res.deliveredPids).toEqual([15024]);
+    expect(_run).toHaveBeenCalledTimes(2); // retried once
+  });
+
+  test('only STILL-missed PIDs are re-targeted — a delivered PID is never re-injected', async () => {
+    const calls = [];
+    // Pass 1: 111 delivers, 222 busy. Pass 2 must target ONLY 222; it delivers.
+    const _run = jest.fn(async (pids) => {
+      calls.push(pids.slice());
+      if (calls.length === 1) return { stdout: [ok(111), skip(222)].join('\n') };
+      return { stdout: ok(222) };
+    });
+
+    const res = await deliverResumeViaConsole({
+      pids: [111, 222], resumeText: 'continue', maxAttempts: 5, retryDelayMs: 0, _run,
+    });
+
+    expect(res.delivered).toBe(2);
+    expect(res.deliveredPids.sort()).toEqual([111, 222]);
+    expect(res.missedPids).toEqual([]);
+    // First pass targets both; the retry targets ONLY the busy 222 (no double-delivery to 111).
+    expect(calls[0].sort()).toEqual([111, 222]);
+    expect(calls[1]).toEqual([222]);
+  });
+
+  test('a persistently busy PID is reported as missed after maxAttempts (no infinite loop)', async () => {
+    const _run = jest.fn(async () => ({ stdout: skip(333) }));
+
+    const res = await deliverResumeViaConsole({
+      pids: [333], resumeText: 'continue', maxAttempts: 3, retryDelayMs: 0, _run,
+    });
+
+    expect(res.delivered).toBe(0);
+    expect(res.success).toBe(false);
+    expect(res.missedPids).toEqual([333]);
+    expect(_run).toHaveBeenCalledTimes(3); // bounded by maxAttempts
+  });
+
+  test('all idle: delivers every PID on the first pass with no retry delay', async () => {
+    const _run = jest.fn(async (pids) => ({ stdout: pids.map(ok).join('\n') }));
+
+    const res = await deliverResumeViaConsole({
+      pids: [1, 2, 3], resumeText: 'continue', maxAttempts: 6, retryDelayMs: 999999, _run,
+    });
+
+    expect(res.delivered).toBe(3);
+    expect(res.missedPids).toEqual([]);
+    expect(_run).toHaveBeenCalledTimes(1); // no retry needed → retryDelayMs never incurred
   });
 });
 
