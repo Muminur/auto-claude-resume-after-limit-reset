@@ -117,6 +117,7 @@ let lastStatusMtime = null;
 let isBackgroundMode = false;  // Track if running detached (no stdout)
 let isDryRun = false;          // Dry-run mode: detect rate limits but don't send keystrokes
 let watchdogCycleCount = 0;    // Counter for watchdog version-check cadence
+let lastHookWatchdogWarnAtMs = null;  // Last time the hook-deregistered warning was emitted (rate-limit gate)
 let dashboard = null;  // Dashboard integration instance
 let processWatcher = null;  // Process watcher for transcript file monitoring
 let currentQueueEntryId = null;
@@ -1413,6 +1414,40 @@ function watchStatusFile() {
   log('info', 'Press Ctrl+C to stop daemon');
 }
 
+const HOOK_WATCHDOG_WARN_INTERVAL_MS = 60 * 60 * 1000; // rate-limit the hook-deregistered warning to once/hour
+
+/**
+ * Decide whether the self-watchdog should warn that the Stop hook may be
+ * deregistered. Extracted as a pure function so Check 4's logic is
+ * unit-testable without the 60s setInterval or live state (Task P3).
+ *
+ * A rate-limited session emits no Stop events, so an active detection in
+ * status.json is exactly when the hook is expected to stay silent — that
+ * must suppress the warning rather than trigger it. The warning is also
+ * rate-limited to once/hour since the watchdog cycle runs every minute.
+ *
+ * @param {object} params
+ * @param {number} params.heartbeatAgeMs - ms since the Stop hook last ran
+ * @param {number} params.thresholdMs - configured staleness threshold
+ * @param {boolean} params.claudeRunning - whether Claude Code processes appear to be running
+ * @param {boolean} params.activeDetection - whether status.json currently has an active detection
+ * @param {number|null} params.lastWarnedAtMs - ms timestamp of the last emitted warning, or null
+ * @param {number} params.nowMs - current time in ms
+ * @returns {{warn: boolean, message?: string}}
+ */
+function decideHookWatchdogWarning({ heartbeatAgeMs, thresholdMs, claudeRunning, activeDetection, lastWarnedAtMs, nowMs }) {
+  if (heartbeatAgeMs <= thresholdMs) return { warn: false };
+  if (!claudeRunning) return { warn: false };
+  if (activeDetection) return { warn: false };
+  if (lastWarnedAtMs != null && (nowMs - lastWarnedAtMs) < HOOK_WATCHDOG_WARN_INTERVAL_MS) return { warn: false };
+
+  const ageHours = (heartbeatAgeMs / (60 * 60 * 1000)).toFixed(1);
+  return {
+    warn: true,
+    message: `[WATCHDOG] No Stop events in ${ageHours}h — sessions may be idle, or the hook may be deregistered.`,
+  };
+}
+
 /**
  * Self-watchdog: verify daemon's own health every 60 seconds.
  * Checks that watch interval is active, directories are writable,
@@ -1461,8 +1496,21 @@ function startSelfWatchdog() {
             // Only warn if Claude Code processes appear to be running
             const claudeRunning = isClaudeRunning();
             if (claudeRunning) {
-              const ageHours = (ageMs / (60 * 60 * 1000)).toFixed(1);
-              log('warning', `[WATCHDOG] Stop hook has not fired in over ${hookWatchdogThresholdHours} hours while Claude is running. Hook may be deregistered. (last run: ${ageHours}h ago)`);
+              // A rate-limited session emits no Stop events, so an active
+              // detection means the hook is expected to be silent — not warn.
+              const activeDetection = !!readStatus();
+              const decision = decideHookWatchdogWarning({
+                heartbeatAgeMs: ageMs,
+                thresholdMs,
+                claudeRunning,
+                activeDetection,
+                lastWarnedAtMs: lastHookWatchdogWarnAtMs,
+                nowMs: Date.now(),
+              });
+              if (decision.warn) {
+                log('warning', decision.message);
+                lastHookWatchdogWarnAtMs = Date.now();
+              }
             }
           }
         }
@@ -2756,4 +2804,4 @@ function setResumeInProgress(val) {
   _isResumeInProgress = !!val;
 }
 
-module.exports = { main, isResetTimeStale, shouldClearBeforeVerification, isResumeInProgress, setResumeInProgress, decideTranscriptPollWrite, writeStatusAtomic };
+module.exports = { main, isResetTimeStale, shouldClearBeforeVerification, isResumeInProgress, setResumeInProgress, decideTranscriptPollWrite, writeStatusAtomic, decideHookWatchdogWarning };
