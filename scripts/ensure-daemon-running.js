@@ -353,6 +353,84 @@ function formatHookOutput(status, message, extra = {}) {
 }
 
 /**
+ * Search the plugin cache for the ACTIVE plugin version's rate-limit-hook.js.
+ * The cache holds several extracted versions side by side; sortEntriesPreferLatest
+ * makes the search visit the highest semver directory first, so the newest
+ * installed hook always wins. Returns null when no cached hook can be found.
+ */
+function findHookInPluginCache() {
+  const cacheDir = path.join(getHomeDir(), '.claude', 'plugins', 'cache');
+  if (!fs.existsSync(cacheDir)) return null;
+  const findHook = (dir, depth = 0) => {
+    if (depth > 5) return null;
+    try {
+      const entries = sortEntriesPreferLatest(fs.readdirSync(dir, { withFileTypes: true }));
+      for (const entry of entries) {
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          const result = findHook(fullPath, depth + 1);
+          if (result) return result;
+        } else if (entry.name === 'rate-limit-hook.js') {
+          return fullPath;
+        }
+      }
+    } catch (e) { /* ignore */ }
+    return null;
+  };
+  return findHook(cacheDir);
+}
+
+/**
+ * Ensure the stable Stop-hook copy's CONTENT matches the active plugin's hook.
+ *
+ * ensureStopHookRegistered() keeps the settings.json POINTER at the stable copy
+ * (~/.claude/hooks/rate-limit-hook.js) healthy, but historically never refreshed
+ * the copy itself — so a months-stale copy kept running every Stop event forever
+ * (observed live: an April copy still doing all detection in July, after a
+ * 1.23.0 update). This makes the copy track the active plugin version.
+ *
+ * Never throws for a missing source: skips with a warning, because session
+ * start must not fail and a stale copy still beats no copy at all.
+ *
+ * @param {string|null} sourcePath - the active plugin version's rate-limit-hook.js
+ * @param {string} destPath - the stable copy location
+ * @returns {'copied'|'refreshed'|'unchanged'|'missing-source'}
+ */
+function ensureHookCopyFresh(sourcePath, destPath) {
+  let sourceContent;
+  try {
+    if (!sourcePath || !fs.existsSync(sourcePath)) {
+      throw new Error('source not found');
+    }
+    sourceContent = fs.readFileSync(sourcePath);
+  } catch (e) {
+    console.error(`[ensure-daemon] Plugin hook source not found (${sourcePath}) — skipping stable hook copy refresh`);
+    return 'missing-source';
+  }
+
+  let destContent = null;
+  try {
+    destContent = fs.readFileSync(destPath);
+  } catch (e) {
+    // Dest missing (or unreadable) — treated as a fresh copy below.
+  }
+
+  if (destContent !== null && destContent.equals(sourceContent)) {
+    // Identical content — leave the file untouched (no write, mtime preserved).
+    return 'unchanged';
+  }
+
+  const outcome = destContent === null ? 'copied' : 'refreshed';
+  fs.mkdirSync(path.dirname(destPath), { recursive: true });
+  // Atomic write: tmp file + rename, matching the repo's status.json convention.
+  const tmpFile = destPath + '.tmp';
+  fs.writeFileSync(tmpFile, sourceContent);
+  fs.renameSync(tmpFile, destPath);
+  console.error(`[ensure-daemon] ${outcome === 'copied' ? 'Installed' : 'Refreshed'} stable hook copy ${destPath} from ${sourcePath}`);
+  return outcome;
+}
+
+/**
  * Ensure the Stop hook (rate-limit-hook.js) is registered in settings.json.
  * This self-heals for ALL users (plugin and manual install) on every session start.
  * If the Stop hook is missing, it adds it. Never throws - session start must not fail.
@@ -370,34 +448,23 @@ function ensureStopHookRegistered() {
       }
     }
     if (!hookPath) {
-      // Check manual install location
+      // Check manual install location (the stable copy)
       const manualHook = path.join(getHomeDir(), '.claude', 'hooks', 'rate-limit-hook.js');
       if (fs.existsSync(manualHook)) {
+        // Validating the POINTER is not enough: also refresh the copy's CONTENT
+        // from the active plugin version, or the Stop hook silently runs
+        // months-old detection logic forever (the v1.23.1 bug).
+        try {
+          ensureHookCopyFresh(findHookInPluginCache(), manualHook);
+        } catch (e) {
+          console.error(`[ensure-daemon] Stable hook copy refresh failed: ${e.message}`);
+        }
         hookPath = manualHook;
       }
     }
     if (!hookPath) {
       // Search plugin cache
-      const cacheDir = path.join(getHomeDir(), '.claude', 'plugins', 'cache');
-      if (fs.existsSync(cacheDir)) {
-        const findHook = (dir, depth = 0) => {
-          if (depth > 5) return null;
-          try {
-            const entries = sortEntriesPreferLatest(fs.readdirSync(dir, { withFileTypes: true }));
-            for (const entry of entries) {
-              const fullPath = path.join(dir, entry.name);
-              if (entry.isDirectory()) {
-                const result = findHook(fullPath, depth + 1);
-                if (result) return result;
-              } else if (entry.name === 'rate-limit-hook.js') {
-                return fullPath;
-              }
-            }
-          } catch (e) { /* ignore */ }
-          return null;
-        };
-        hookPath = findHook(cacheDir);
-      }
+      hookPath = findHookInPluginCache();
     }
 
     // If hook script not found on disk, nothing to register
@@ -555,6 +622,8 @@ module.exports = {
   formatHookOutput,
   getMissingDeps,
   installMissingDeps,
+  findHookInPluginCache,
+  ensureHookCopyFresh,
   ensureStopHookRegistered,
   REQUIRED_DEPS
 };
