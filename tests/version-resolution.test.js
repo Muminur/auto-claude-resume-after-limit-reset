@@ -52,8 +52,8 @@ describe('sortEntriesPreferLatest', () => {
   });
 });
 
-describe('shouldRestartForVersion (session-start update adoption)', () => {
-  test('restarts when running version differs from the active version', () => {
+describe('shouldRestartForVersion (session-start update adoption, upgrade-only)', () => {
+  test('restarts when the active version is newer than the running version (upgrade)', () => {
     // /plugin update activated 1.20.0 but the long-lived daemon still runs 1.16.3
     expect(shouldRestartForVersion('1.16.3', '1.20.0')).toBe(true);
   });
@@ -62,10 +62,32 @@ describe('shouldRestartForVersion (session-start update adoption)', () => {
     expect(shouldRestartForVersion('1.20.0', '1.20.0')).toBe(false);
   });
 
+  test('does NOT restart on a downgrade (RC5 2026-07-14 incident: never revert to an older build)', () => {
+    // A stale session's SessionStart hook (old CLAUDE_PLUGIN_ROOT) must not be
+    // able to downgrade a newer running daemon to an older one — that's exactly
+    // what happened at 13:36 on 2026-07-14, and the old code then missed a
+    // genuine rate-limit event.
+    expect(shouldRestartForVersion('1.23.1', '1.22.1')).toBe(false);
+    expect(shouldRestartForVersion('1.24.0', '1.16.3')).toBe(false);
+  });
+
   test('does NOT restart when either version is unknown (avoids false restarts)', () => {
     // An older daemon that never recorded its version must be left alone.
     expect(shouldRestartForVersion(null, '1.20.0')).toBe(false);
     expect(shouldRestartForVersion('1.20.0', null)).toBe(false);
     expect(shouldRestartForVersion(null, null)).toBe(false);
+  });
+
+  test('does NOT restart when either version is a non-semver string (unparseable)', () => {
+    expect(shouldRestartForVersion('not-a-version', '1.20.0')).toBe(false);
+    expect(shouldRestartForVersion('1.16.3', 'not-a-version')).toBe(false);
+  });
+
+  test('prerelease/build suffixes are ignored (triple-only comparison): 1.24.0-beta.1 vs 1.24.0 -> false', () => {
+    // The version compare only looks at the leading MAJOR.MINOR.PATCH triple, so
+    // "1.24.0-beta.1" is treated as equal to "1.24.0" — neither an upgrade nor a
+    // downgrade, so no restart either direction.
+    expect(shouldRestartForVersion('1.24.0-beta.1', '1.24.0')).toBe(false);
+    expect(shouldRestartForVersion('1.24.0', '1.24.0-beta.1')).toBe(false);
   });
 });

@@ -20,7 +20,7 @@ const STATUS_FILE = path.join(STATUS_DIR, 'status.json');
 
 // Same patterns as the hook
 const RATE_LIMIT_PATTERNS = [
-  /You['‘’]ve hit your (?:usage |monthly spend )?limit/i,
+  /You['‘’]ve hit your (?:usage |monthly spend |session |weekly )?limit/i,
   /You’re out of extra usage/i,
   /out of extra usage/i,
   /out of.*usage.*resets/i,
@@ -143,6 +143,11 @@ function classifyEntry(entry) {
       }
       for (const t of texts) {
         if (RATE_LIMIT_ERROR_SHAPE.test(t)) {
+          // A Read-tool file dump (cat -n format: "<n>\t…" lines) that merely
+          // quotes the error shape from source is not a live event. Numbered
+          // lines mark a dump; skip it and keep scanning — a genuine API error
+          // payload has no numbered lines and still detects.
+          if ((t.match(/^\s*\d+\t/gm) || []).length >= 2) continue;
           return { message: t.substring(0, 500), via: 'prose' };
         }
       }
@@ -294,10 +299,14 @@ function scanFileTail(filePath, tailBytes = 16384, startOffset = null) {
     // Metadata-first, field-scoped classification — never the whole entry.
     const classified = classifyEntry(entry);
     if (classified) {
+      // Anchor the reset on the event's own timestamp (genuine metadata events
+      // carry a top-level ISO `timestamp`) so a catch-up scan of an already-
+      // passed reset stays same-day instead of rolling a day forward. No
+      // timestamp => parseResetTime falls back to now (current behavior).
       return {
         message: classified.message,
         detected_via: classified.via,
-        ...parseResetTime(classified.message),
+        ...parseResetTime(classified.message, entry.timestamp),
       };
     }
   }
@@ -361,6 +370,7 @@ class ProcessWatcher {
     this._tailBytes = options.tailBytes || 16384;
     this._watchers = [];
     this._debounceTimers = {};
+    this._pendingRescan = {};  // Files changed during an open debounce window
     this._fileSizes = {};  // Track file sizes to detect appends
     this._running = false;
     this._maxWatchers = 50;
@@ -407,7 +417,7 @@ class ProcessWatcher {
           const newDir = path.join(CLAUDE_PROJECTS_DIR, filename);
           try {
             const realNewDir = fs.realpathSync(newDir);
-            if (!realNewDir.startsWith(CLAUDE_PROJECTS_DIR)) return;
+            if (!realNewDir.startsWith(CLAUDE_PROJECTS_DIR + path.sep)) return;
             if (fs.statSync(newDir).isDirectory()) {
               this._watchDir(newDir);
             }
@@ -431,6 +441,11 @@ class ProcessWatcher {
           delete this._debounceTimers[filePath];
         }
       }
+      for (const filePath of Object.keys(this._pendingRescan)) {
+        if (!fs.existsSync(filePath)) {
+          delete this._pendingRescan[filePath];
+        }
+      }
     }, 60000);
 
     this._log('info', `Process watcher: monitoring ${this._watchers.length - 1} project directories`);
@@ -446,7 +461,7 @@ class ProcessWatcher {
         const filePath = path.join(dirPath, entry);
         try {
           const realFilePath = fs.realpathSync(filePath);
-          if (!realFilePath.startsWith(CLAUDE_PROJECTS_DIR)) continue;
+          if (!realFilePath.startsWith(CLAUDE_PROJECTS_DIR + path.sep)) continue;
           this._fileSizes[filePath] = fs.statSync(filePath).size;
         } catch {}
       }
@@ -466,49 +481,85 @@ class ProcessWatcher {
         const filePath = path.join(dirPath, filename);
         try {
           const realFilePath = fs.realpathSync(filePath);
-          if (!realFilePath.startsWith(CLAUDE_PROJECTS_DIR)) return;
+          if (!realFilePath.startsWith(CLAUDE_PROJECTS_DIR + path.sep)) return;
         } catch {
           return;
         }
 
-        // Debounce: don't scan the same file more than once per debounceMs
-        if (this._debounceTimers[filePath]) return;
-        this._debounceTimers[filePath] = setTimeout(() => {
-          delete this._debounceTimers[filePath];
-        }, this._debounceMs);
-
-        // Only scan if file grew (new content appended), and only the new bytes.
-        let lastSize;
-        let currentSize;
-        try {
-          currentSize = fs.statSync(filePath).size;
-          lastSize = this._fileSizes[filePath];
-          if (typeof lastSize !== 'number') {
-            // First time we see this file — record current size and skip
-            // historical content. A real new rate-limit will arrive in a
-            // later append and be picked up then.
-            this._fileSizes[filePath] = currentSize;
-            return;
-          }
-          if (currentSize <= lastSize) {
-            this._fileSizes[filePath] = currentSize;
-            return;
-          }
-          this._fileSizes[filePath] = currentSize;
-        } catch {
-          return;
-        }
-
-        // Scan only the bytes appended since the last check.
-        const result = scanFileTail(filePath, this._tailBytes, lastSize);
-        if (result) {
-          this._log('warning', `Process watcher: rate limit found in ${filename}`);
-          writeStatus(result, this._logFn);
-        }
+        this._handleChange(filePath);
       });
       this._watchers.push(watcher);
     } catch (err) {
       this._log('debug', `Process watcher: cannot watch ${dirPath}: ${err.message}`);
+    }
+  }
+
+  /**
+   * Dispatch a validated .jsonl change through the trailing-edge debounce.
+   * Leading edge scans immediately; a change arriving while the window is open
+   * flags a rescan (instead of being dropped) so the LAST writes before a
+   * stall — where rate-limit bursts land — are never left unscanned.
+   */
+  _handleChange(filePath) {
+    if (this._debounceTimers[filePath]) {
+      this._pendingRescan[filePath] = true;
+      return;
+    }
+    this._armDebounce(filePath);
+    this._scanChanged(filePath);
+  }
+
+  /**
+   * Arm the per-file debounce timer. On expiry, if a change came in during the
+   * window, re-arm and rescan the newly appended bytes. Scan rate stays capped
+   * at one per debounceMs per file.
+   */
+  _armDebounce(filePath) {
+    this._debounceTimers[filePath] = setTimeout(() => {
+      delete this._debounceTimers[filePath];
+      if (this._pendingRescan[filePath]) {
+        delete this._pendingRescan[filePath];
+        if (this._running) {
+          this._armDebounce(filePath);
+          this._scanChanged(filePath);
+        }
+      }
+    }, this._debounceMs);
+  }
+
+  /**
+   * Scan the bytes appended to a changed file since it was last seen, and
+   * write status.json if a rate-limit event is found. First sight of a file
+   * only records its size — historical content is not re-scanned.
+   */
+  _scanChanged(filePath) {
+    // Only scan if file grew (new content appended), and only the new bytes.
+    let lastSize;
+    let currentSize;
+    try {
+      currentSize = fs.statSync(filePath).size;
+      lastSize = this._fileSizes[filePath];
+      if (typeof lastSize !== 'number') {
+        // First time we see this file — record current size and skip
+        // historical content. A real new rate-limit will arrive in a
+        // later append and be picked up then.
+        this._fileSizes[filePath] = currentSize;
+        return;
+      }
+      if (currentSize <= lastSize) {
+        this._fileSizes[filePath] = currentSize;
+        return;
+      }
+      this._fileSizes[filePath] = currentSize;
+    } catch {
+      return;
+    }
+
+    // Scan only the bytes appended since the last check.
+    const result = scanFileTail(filePath, this._tailBytes, lastSize);
+    if (result) {
+      this._log('warning', `Process watcher: rate limit found in ${path.basename(filePath)}`);
+      writeStatus(result, this._logFn);
     }
   }
 
@@ -529,6 +580,7 @@ class ProcessWatcher {
       clearTimeout(timer);
     }
     this._debounceTimers = {};
+    this._pendingRescan = {};
     this._log('info', 'Process watcher: stopped');
   }
 }

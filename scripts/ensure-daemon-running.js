@@ -79,6 +79,43 @@ function installMissingDeps(dir, deps) {
 }
 
 /**
+ * Parse the leading MAJOR.MINOR.PATCH triple out of a version-like string
+ * (directory name, VERSION constant, etc). The single shared implementation
+ * for every version comparison in this file — sortEntriesPreferLatest and
+ * compareVersions both call this instead of each having their own regex.
+ *
+ * @param {string} value
+ * @returns {[number,number,number]|null} null when the string doesn't start
+ *   with a numeric triple
+ */
+function parseVersionTriple(value) {
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(String(value));
+  return m ? [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10)] : null;
+}
+
+/**
+ * Compare two version-like strings by MAJOR.MINOR.PATCH only. Prerelease/build
+ * suffixes are ignored (parseVersionTriple only reads the leading triple), so
+ * "1.24.0-beta.1" compares EQUAL to "1.24.0" — intentionally coarse, since the
+ * daemon has no prerelease channel to distinguish.
+ *
+ * @param {string|null} a
+ * @param {string|null} b
+ * @returns {number|null} negative if a<b, 0 if equal, positive if a>b, or
+ *   null when either side fails to parse (callers must treat null as
+ *   "unknown", never as "equal")
+ */
+function compareVersions(a, b) {
+  const va = parseVersionTriple(a);
+  const vb = parseVersionTriple(b);
+  if (!va || !vb) return null;
+  for (let i = 0; i < 3; i++) {
+    if (va[i] !== vb[i]) return va[i] - vb[i];
+  }
+  return 0;
+}
+
+/**
  * Order directory entries so that the HIGHEST semver version directory is visited
  * first. The plugin cache can hold several extracted versions side by side
  * (e.g. 1.16.3 and 1.19.0); without this, a depth-first search returns the first
@@ -89,13 +126,9 @@ function installMissingDeps(dir, deps) {
  * @returns {Array} the same array, sorted in place (versions descending, first)
  */
 function sortEntriesPreferLatest(entries) {
-  const parse = (name) => {
-    const m = /^(\d+)\.(\d+)\.(\d+)/.exec(String(name));
-    return m ? [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10)] : null;
-  };
   entries.sort((a, b) => {
-    const va = parse(a.name);
-    const vb = parse(b.name);
+    const va = parseVersionTriple(a.name);
+    const vb = parseVersionTriple(b.name);
     if (va && vb) {
       for (let i = 0; i < 3; i++) { if (va[i] !== vb[i]) return vb[i] - va[i]; }
       return 0;
@@ -107,47 +140,81 @@ function sortEntriesPreferLatest(entries) {
   return entries;
 }
 
-// Find daemon path - check plugin location first, then manual install location
+/**
+ * Search the plugin cache for auto-resume-daemon.js, preferring the highest
+ * semver directory (sortEntriesPreferLatest) so a stale cached build never
+ * shadows a newer one within the cache itself. Returns null when nothing is
+ * found or the search fails (e.g. permission errors, circular symlinks).
+ */
+function findDaemonInPluginCache() {
+  const pluginCache = path.join(getHomeDir(), '.claude', 'plugins', 'cache');
+  if (!fs.existsSync(pluginCache)) return null;
+  try {
+    const findDaemon = (dir) => {
+      const entries = sortEntriesPreferLatest(fs.readdirSync(dir, { withFileTypes: true }));
+      for (const entry of entries) {
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          const result = findDaemon(fullPath);
+          if (result) return result;
+        } else if (entry.name === 'auto-resume-daemon.js') {
+          return fullPath;
+        }
+      }
+      return null;
+    };
+    return findDaemon(pluginCache);
+  } catch (e) {
+    // Ignore search errors
+    return null;
+  }
+}
+
+/**
+ * Find the daemon script to launch (or compare against a running instance).
+ *
+ * M3 fix (2026-07-14 incident): this used to return the CLAUDE_PLUGIN_ROOT
+ * daemon unconditionally whenever the file existed, so a stale Claude session
+ * (an old plugin root pointing at an outdated extraction) could cold-start old
+ * code even when a newer build already sat in the plugin cache. Now every
+ * location that actually has a daemon file is gathered as a candidate, each
+ * candidate's own version is read from its file, and the HIGHEST-version
+ * candidate wins. Ties and unparseable versions fall back to the original
+ * precedence order (plugin root, then manual install, then plugin cache), so
+ * the common case of a single candidate is unaffected.
+ */
 function findDaemonPath() {
+  const candidates = [];
+
   // Check if running from plugin (CLAUDE_PLUGIN_ROOT is set)
   if (process.env.CLAUDE_PLUGIN_ROOT) {
     const pluginDaemon = path.join(process.env.CLAUDE_PLUGIN_ROOT, 'auto-resume-daemon.js');
-    if (fs.existsSync(pluginDaemon)) {
-      return pluginDaemon;
-    }
+    if (fs.existsSync(pluginDaemon)) candidates.push(pluginDaemon);
   }
 
   // Check manual install location
   const manualDaemon = path.join(getAutoResumeDir(), 'auto-resume-daemon.js');
-  if (fs.existsSync(manualDaemon)) {
-    return manualDaemon;
-  }
+  if (fs.existsSync(manualDaemon)) candidates.push(manualDaemon);
 
-  // Search in plugin cache
-  const pluginCache = path.join(getHomeDir(), '.claude', 'plugins', 'cache');
-  if (fs.existsSync(pluginCache)) {
-    try {
-      const findDaemon = (dir) => {
-        const entries = sortEntriesPreferLatest(fs.readdirSync(dir, { withFileTypes: true }));
-        for (const entry of entries) {
-          const fullPath = path.join(dir, entry.name);
-          if (entry.isDirectory()) {
-            const result = findDaemon(fullPath);
-            if (result) return result;
-          } else if (entry.name === 'auto-resume-daemon.js') {
-            return fullPath;
-          }
-        }
-        return null;
-      };
-      const found = findDaemon(pluginCache);
-      if (found) return found;
-    } catch (e) {
-      // Ignore search errors
+  // Search in plugin cache (already prefers the latest version within the cache)
+  const cacheDaemon = findDaemonInPluginCache();
+  if (cacheDaemon) candidates.push(cacheDaemon);
+
+  if (candidates.length === 0) return null;
+  if (candidates.length === 1) return candidates[0]; // sole candidate wins even if unparseable
+
+  let best = candidates[0];
+  let bestVersion = readDaemonFileVersion(best);
+  for (let i = 1; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    const candidateVersion = readDaemonFileVersion(candidate);
+    const cmp = compareVersions(candidateVersion, bestVersion);
+    if (cmp !== null && cmp > 0) {
+      best = candidate;
+      bestVersion = candidateVersion;
     }
   }
-
-  return null;
+  return best;
 }
 
 /**
@@ -278,16 +345,24 @@ function readRunningDaemonVersion() {
 
 /**
  * Decide whether the running daemon should be restarted to adopt the active
- * version. Only true when BOTH versions are known and they differ — an unknown
- * version (older daemon without a recorded version) must NOT trigger a restart,
- * to avoid restart loops / false positives.
+ * version. Upgrade-only (RC5/F5 fix, 2026-07-14 incident): true ONLY when both
+ * versions parse AND the active version is strictly NEWER than the running
+ * one. A downgrade must never happen automatically — on 2026-07-14 a stale
+ * session's SessionStart hook (old CLAUDE_PLUGIN_ROOT) restarted a newer
+ * running daemon onto 1.22.1 simply because the versions differed, and the
+ * older code then missed a genuine rate-limit event. An unknown/unparseable
+ * version on either side also must NOT trigger a restart, to avoid restart
+ * loops / false positives. Prerelease/build suffixes are compare-insensitive
+ * (see compareVersions): "1.24.0-beta.1" vs "1.24.0" is treated as equal, so
+ * neither direction restarts.
  *
  * @param {string|null} runningVersion
  * @param {string|null} activeVersion
  * @returns {boolean}
  */
 function shouldRestartForVersion(runningVersion, activeVersion) {
-  return Boolean(activeVersion && runningVersion && activeVersion !== runningVersion);
+  const cmp = compareVersions(activeVersion, runningVersion);
+  return cmp !== null && cmp > 0;
 }
 
 /**
@@ -554,15 +629,23 @@ function main() {
       // Auto-adopt updates at session start: `/plugin update` activates a new
       // version but never restarts the long-lived daemon, so without this it keeps
       // running the old code indefinitely (the root cause of stale builds). If the
-      // running version differs from the now-active version, restart onto the new
-      // one. Only act when BOTH versions are known, to avoid false restarts.
+      // active version is NEWER than the running one, restart onto it. Upgrade-only
+      // (RC5 fix): a downgrade must never happen automatically — that is what let a
+      // stale session's SessionStart hook revert a newer daemon to 1.22.1 on
+      // 2026-07-14, and the old code then missed a genuine rate-limit event.
       const activeVersion = daemonPath ? readDaemonFileVersion(daemonPath) : null;
       const runningVersion = readRunningDaemonVersion();
       if (shouldRestartForVersion(runningVersion, activeVersion)) {
         stopRunningDaemonForUpdate();
         // fall through to start the active version below
       } else {
-        // Up to date (or version undeterminable) — leave the running daemon alone.
+        // Not an upgrade — either up to date, a version is undeterminable, or this
+        // session would be a downgrade. Diagnose the downgrade case specifically:
+        // it's the one that silently reverted a daemon in the 2026-07-14 incident.
+        const downgradeCmp = compareVersions(runningVersion, activeVersion);
+        if (downgradeCmp !== null && downgradeCmp > 0) {
+          console.error(`[ensure-daemon] running v${runningVersion} is newer than the session's v${activeVersion} — not downgrading (use auto-resume:stop then start to force)`);
+        }
         console.log(JSON.stringify(formatHookOutput('running', 'Auto-resume daemon is running')));
         process.exit(0);
         return;
@@ -608,12 +691,15 @@ if (require.main === module) {
 
 // Export functions for testing
 module.exports = {
+  parseVersionTriple,
+  compareVersions,
   sortEntriesPreferLatest,
   readDaemonFileVersion,
   readRunningDaemonVersion,
   shouldRestartForVersion,
   stopRunningDaemonForUpdate,
   findDaemonPath,
+  findDaemonInPluginCache,
   isDaemonRunning,
   isDaemonHeartbeatFresh,
   checkStopHookHealth,

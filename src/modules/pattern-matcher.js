@@ -9,16 +9,19 @@
 
 /**
  * Default hardcoded rate limit patterns.
+ *
+ * Parity-only: this module backs config-driven pattern loading and tests.
+ * Runtime hot-path detection (Stop hook, ProcessWatcher) is fixed separately.
  */
 const DEFAULT_PATTERNS = [
-  /You['\u2018\u2019]ve hit your (?:usage |monthly spend )?limit.*?(?:resets\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)\s*\([^)]+\))?/i,
+  /You['\u2018\u2019]ve hit your (?:usage |monthly spend |session |weekly )?limit.*?(?:resets\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)\s*\([^)]+\))?/i,
   /You['\u2018\u2019]ve hit your org['\u2018\u2019]s monthly usage limit/i,
   /monthly spend limit/i,
   /exceeded your current quota/i,
   /Rate limit exceeded/i,
   /"type"\s*:\s*"rate_limit_error"/,
   /try again in\s+(\d+)\s*(minutes?|hours?|seconds?)/i,
-  /resets\s+(\d+)(am|pm)\s*\(([^)]+)\)/i,
+  /resets\s+(\d+)(?::(\d+))?(am|pm)\s*\(([^)]+)\)/i,
   /too many requests/i,
 ];
 

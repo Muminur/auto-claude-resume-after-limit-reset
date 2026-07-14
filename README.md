@@ -8,7 +8,8 @@ Automatically resumes Claude Code terminal sessions when rate limits reset. No m
 Claude Code hits rate limit
         ↓
 Stop hook detects rate limit message:
-  "You've hit your limit · resets 8pm (Asia/Dhaka)"
+  "You've hit your session limit · resets 5:30pm (Asia/Dhaka)"
+  "You've hit your weekly limit · resets 10am (Asia/Dhaka)"
   "You're out of extra usage · resets 10:50pm (Asia/Dhaka)"
   "You've hit your org's monthly usage limit"
         ↓
@@ -631,6 +632,41 @@ Patterns are compiled as case-insensitive RegExp. Max length 200 chars. Nested q
 ```
 
 ## Changelog
+
+### v1.24.0 — Session/weekly limit detection, metadata-aware poller, downtime catch-up (2026-07-14)
+
+**Fixes: the 2026-07-14 missed-reset incident — a genuine "You've hit your session limit · resets 5:30pm (Asia/Dhaka)" event produced no detection, no countdown, and no auto-resume.**
+
+- **fix(poller): metadata-aware transcript polling.** The 30s polling fallback
+  previously reused the Stop hook's analyzer, which could not see genuine
+  limit events (structured `error:"rate_limit"` + assistant text). It now uses
+  the watcher's metadata-first, field-scoped scanner, so polling is a true
+  safety net behind `fs.watch`.
+- **fix(watcher): burst appends are no longer swallowed by the debounce.**
+  Limit events arrive in a write burst and are the last bytes before a session
+  stalls; a change during the debounce window now schedules a trailing rescan
+  instead of being dropped.
+- **feat(poller): startup catch-up scan.** On daemon start, transcripts
+  modified within the stale window (default 2h) get a one-shot scan, so a
+  limit that hit while the daemon was down is still caught — and a reset that
+  just passed resumes immediately. Reset times are anchored to the transcript
+  event's own timestamp, so a passed reset is no longer rolled forward a day.
+- **feat(poller): offset-aware multi-file scanning.** Each tick scans all
+  recently-modified transcripts (newest first, capped at 8) and only the bytes
+  appended since the last scan. A `last-handled-reset.json` marker (written
+  whenever a detection is cleared, including manual reset) prevents an
+  already-handled event from re-triggering "continue" after a restart.
+- **fix(hook): metadata gate.** The Stop hook now recognizes the structured
+  assistant error shape directly, not just prose patterns.
+- **fix(patterns): "session limit" and "weekly limit" variants** added to the
+  prose patterns in the hook, watcher, and pattern-matcher; the standalone
+  resets pattern now accepts minutes ("resets 5:30pm").
+- **fix(ensure-daemon): upgrade-only version adoption.** A stale session's
+  SessionStart hook could previously *downgrade* a newer running daemon
+  (observed live: v1.22.1 replaced a v1.23.x daemon hours before the missed
+  event). Version adoption now restarts only for genuine upgrades, and cold
+  starts pick the highest-version daemon across the plugin root, manual
+  install, and plugin cache.
 
 ### v1.23.1 — Stable hook copy is content-refreshed on update, not just re-pointed (2026-07-14)
 

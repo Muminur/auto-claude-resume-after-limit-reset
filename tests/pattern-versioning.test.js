@@ -78,5 +78,50 @@ describe('Rate Limit Pattern Versioning', () => {
       expect(matchesRateLimitPattern("Hello world", patterns)).toBe(false);
       expect(matchesRateLimitPattern("Fix the rate limit hook code", patterns)).toBe(false);
     });
+
+    // 2026-07-14 incident corpus: "session limit" / "weekly limit" phrasing and
+    // minutes-bearing reset times were missed. See docs/plans/2026-07-14-session-limit-miss-fix-plan.md
+    describe('session-limit incident corpus (2026-07-14)', () => {
+      const patterns = loadPatterns({});
+
+      it('matches bare "session limit" phrasing via the alternation (no resets clause)', () => {
+        // Isolates the alternation fix: no resets tail present to match on its own.
+        const text = "You've hit your " + 'session limit';
+        expect(matchesRateLimitPattern(text, patterns)).toBe(true);
+      });
+
+      it('matches bare "weekly limit" phrasing via the alternation (no resets clause)', () => {
+        const text = "You've hit your " + 'weekly limit';
+        expect(matchesRateLimitPattern(text, patterns)).toBe(true);
+      });
+
+      it('matches the genuine session-limit sentence with minutes in the reset time', () => {
+        const text = "You've hit your session limit" + ' · resets 5:30pm (Asia/Dhaka)';
+        expect(matchesRateLimitPattern(text, patterns)).toBe(true);
+      });
+
+      it('matches the weekly-limit variant sentence', () => {
+        const text = "You've hit your weekly limit" + ' · resets 10am (Asia/Dhaka)';
+        expect(matchesRateLimitPattern(text, patterns)).toBe(true);
+      });
+
+      it('matches the curly-apostrophe session-limit variant', () => {
+        const text = 'You’ve hit your session limit' + ' · resets 5:30pm (Asia/Dhaka)';
+        expect(matchesRateLimitPattern(text, patterns)).toBe(true);
+      });
+
+      it('matches a minutes-bearing resets clause on its own (standalone resets pattern)', () => {
+        // Isolates the resets-regex fix: no "You've hit your limit" prefix present.
+        expect(matchesRateLimitPattern('resets 5:30pm (Asia/Dhaka)', patterns)).toBe(true);
+      });
+
+      it('does not match unrelated "limit" prose', () => {
+        expect(matchesRateLimitPattern('The limit is 5 requests per hour', patterns)).toBe(false);
+      });
+
+      it('does not match "hit your stride"', () => {
+        expect(matchesRateLimitPattern("You've hit your stride", patterns)).toBe(false);
+      });
+    });
   });
 });

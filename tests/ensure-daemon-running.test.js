@@ -432,6 +432,65 @@ describe('ensure-daemon-running', () => {
       process.kill = originalKill;
     });
 
+    it('should NOT downgrade a running daemon that is newer than the active version (RC5 regression fence)', () => {
+      // 2026-07-14 incident: a stale session's SessionStart hook (old
+      // CLAUDE_PLUGIN_ROOT) restarted a newer running daemon onto 1.22.1
+      // simply because the versions differed. This pins main() itself
+      // (not just shouldRestartForVersion in isolation) to upgrade-only:
+      // the running daemon (1.24.0, per heartbeat) must be left alone when
+      // the session's own active build (1.22.1) is older.
+      const pluginRoot = '/path/to/plugin';
+      process.env.CLAUDE_PLUGIN_ROOT = pluginRoot;
+      const daemonPath = path.join(pluginRoot, 'auto-resume-daemon.js');
+      const heartbeatFile = path.join(mockAutoResumeDir, 'heartbeat.json');
+
+      fs.existsSync.mockImplementation(p => {
+        if (p === mockPidFile) return true;
+        if (p === daemonPath) return true;
+        if (p === heartbeatFile) return true;
+        return false;
+      });
+
+      fs.readFileSync.mockImplementation(p => {
+        if (p === mockPidFile) return '12345';
+        if (p === daemonPath) return "const VERSION = '1.22.1';\n"; // stale session's active build
+        if (p === heartbeatFile) {
+          return JSON.stringify({ timestamp: Date.now(), version: '1.24.0' }); // running daemon is NEWER
+        }
+        return '';
+      });
+
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+      Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+      const originalKill = process.kill;
+      process.kill = jest.fn(); // kill(pid, 0) doesn't throw -> process alive
+      const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation();
+
+      main();
+
+      expect(spawn).not.toHaveBeenCalled();
+      expect(consoleLogSpy).toHaveBeenCalledWith(
+        JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: 'SessionStart',
+            additionalContext: 'Auto-resume daemon is running'
+          },
+          status: 'running'
+        })
+      );
+      expect(consoleErrorSpy).toHaveBeenCalledWith(
+        expect.stringContaining("running v1.24.0 is newer than the session's v1.22.1")
+      );
+      expect(processExitSpy).toHaveBeenCalledWith(0);
+
+      // Cleanup
+      consoleErrorSpy.mockRestore();
+      if (originalPlatform) {
+        Object.defineProperty(process, 'platform', originalPlatform);
+      }
+      process.kill = originalKill;
+    });
+
     it('should return not_found when daemon path not found', () => {
       fs.existsSync.mockReturnValue(false);
 

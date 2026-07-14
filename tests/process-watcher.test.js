@@ -302,6 +302,84 @@ describe('classifyEntry', () => {
     expect(classifyEntry({ type: 'user', message: "You've hit your limit · resets 9pm (UTC)" })).toBeNull();
     expect(classifyEntry({ type: 'user', data: 'Rate limit exceeded' })).toBeNull();
   });
+
+  // --- F4: prose alternation extended to session / weekly limits ---
+
+  test('prose: session-limit variant on a system entry is detected', () => {
+    const text = "You've hit your session " + 'limit · resets 5:30pm (Asia/Dhaka)';
+    const result = classifyEntry({ type: 'system', message: text });
+    expect(result).not.toBeNull();
+    expect(result.via).toBe('prose');
+  });
+
+  test('prose: weekly-limit variant on a system entry is detected', () => {
+    const text = "You've hit your weekly " + 'limit · resets 10am (Asia/Dhaka)';
+    const result = classifyEntry({ type: 'system', message: text });
+    expect(result).not.toBeNull();
+    expect(result.via).toBe('prose');
+  });
+
+  test('prose: curly-apostrophe session-limit variant is detected', () => {
+    const text = 'You’ve hit your session ' + 'limit · resets 5:30pm (Asia/Dhaka)';
+    const result = classifyEntry({ type: 'system', message: text });
+    expect(result).not.toBeNull();
+    expect(result.via).toBe('prose');
+  });
+
+  // Bare forms (no "resets …" suffix) — these match ONLY via the extended
+  // alternation, so they red without F4 and pin the pattern change itself.
+  test('prose: bare "hit your session limit" (no resets suffix) is detected', () => {
+    const text = "You've hit your session " + 'limit';
+    const result = classifyEntry({ type: 'system', message: text });
+    expect(result).not.toBeNull();
+    expect(result.via).toBe('prose');
+  });
+
+  test('prose: bare "hit your weekly limit" (no resets suffix) is detected', () => {
+    const text = "You've hit your weekly " + 'limit';
+    const result = classifyEntry({ type: 'system', message: text });
+    expect(result).not.toBeNull();
+    expect(result.via).toBe('prose');
+  });
+
+  test('tool_result carrying NEW-variant prose (session/weekly) is NOT detected', () => {
+    const sessionText = 'file dump: ' + "You've hit your session " + 'limit · resets 5:30pm (Asia/Dhaka) ...';
+    const sessionEntry = {
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x', content: sessionText }] },
+    };
+    expect(classifyEntry(sessionEntry)).toBeNull();
+
+    const weeklyText = 'file dump: ' + "You've hit your weekly " + 'limit · resets 10am (Asia/Dhaka) ...';
+    const weeklyEntry = {
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x', content: weeklyText }] },
+    };
+    expect(classifyEntry(weeklyEntry)).toBeNull();
+  });
+
+  // --- F3: numbered file-dump guard on the tool_result error-shape path ---
+
+  test('numbered file-dump tool_result quoting the error shape is NOT detected', () => {
+    const shape = '"type": "rate_limit_' + 'error"';
+    const dump = '   1\tconst PATTERNS = [\n   2\t  { ' + shape + ' },\n   3\t];\n';
+    const entry = {
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x', content: dump }] },
+    };
+    expect(classifyEntry(entry)).toBeNull();
+  });
+
+  test('plain error-shape payload tool_result (not a numbered dump) is STILL detected', () => {
+    const payload = '{' + '"type": "rate_limit_' + 'error","message":"too many requests"}';
+    const entry = {
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x', content: payload }] },
+    };
+    const result = classifyEntry(entry);
+    expect(result).not.toBeNull();
+    expect(result.via).toBe('prose');
+  });
 });
 
 describe('scanFileTail', () => {
@@ -434,6 +512,59 @@ describe('scanFileTail', () => {
     const f = tmpFile(oldContent + newContent);
     expect(scanFileTail(f, 16384, oldContent.length)).toBeNull();
     expect(scanFileTail(f)).not.toBeNull();
+    cleanup(f);
+  });
+
+  test('genuine metadata event with 5:30pm resets detects with minutes = 30', () => {
+    const entry = {
+      ...GENUINE_METADATA_ENTRY,
+      message: {
+        role: 'assistant',
+        model: 'synthetic',
+        content: [{ type: 'text', text: "You've hit your session " + 'limit · resets 5:30pm (Asia/Dhaka)' }],
+      },
+    };
+    const f = tmpFile(JSON.stringify(entry) + '\n');
+    const r = scanFileTail(f);
+    expect(r).not.toBeNull();
+    expect(r.detected_via).toBe('metadata');
+    expect(r.timezone).toBe('Asia/Dhaka');
+    // 5:30pm Asia/Dhaka (UTC+6) === 11:30 UTC — minutes must survive parsing.
+    expect(new Date(r.reset_time).getUTCMinutes()).toBe(30);
+    cleanup(f);
+  });
+
+  // --- refDate anchoring on the entry timestamp (2026-07-14 catch-up incident) ---
+
+  test('reset anchors on the entry timestamp: a passed 5:30pm stays SAME-DAY, not tomorrow', () => {
+    // Genuine metadata event stamped 11:27:40Z (17:27:40 Dhaka). The reset
+    // "5:30pm (Asia/Dhaka)" === 11:30 UTC is 30 min AFTER the event, so it must
+    // resolve to the same day (07-14T11:30Z) — not roll forward a full day just
+    // because the daemon scanned it later.
+    const entry = {
+      type: 'assistant', error: 'rate_limit', isApiErrorMessage: true, apiErrorStatus: 429,
+      timestamp: '2026-07-14T11:27:40.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: "You've hit your session " + 'limit · resets 5:30pm (Asia/Dhaka)' }] },
+    };
+    const f = tmpFile(JSON.stringify(entry) + '\n');
+    const r = scanFileTail(f);
+    expect(r).not.toBeNull();
+    expect(r.reset_time).toBe('2026-07-14T11:30:00.000Z');
+    cleanup(f);
+  });
+
+  test('an entry WITHOUT a timestamp anchors the reset on now (within the next 24h)', () => {
+    const entry = {
+      type: 'assistant', error: 'rate_limit', isApiErrorMessage: true, apiErrorStatus: 429,
+      message: { role: 'assistant', content: [{ type: 'text', text: "You've hit your session " + 'limit · resets 5:30pm (Asia/Dhaka)' }] },
+    };
+    const f = tmpFile(JSON.stringify(entry) + '\n');
+    const r = scanFileTail(f);
+    expect(r).not.toBeNull();
+    const resetMs = new Date(r.reset_time).getTime();
+    // Anchored on now: always a future (or same-instant) reset, at most 24h out.
+    expect(resetMs).toBeGreaterThan(Date.now() - 60 * 1000);
+    expect(resetMs).toBeLessThanOrEqual(Date.now() + 24 * 60 * 60 * 1000 + 60 * 1000);
     cleanup(f);
   });
 });
@@ -622,5 +753,86 @@ describe('ProcessWatcher class', () => {
     expect(typeof watcher.stop).toBe('function');
     expect(watcher._running).toBe(false);
     // Don't actually start the watcher in tests (would need real project dirs).
+  });
+});
+
+describe('ProcessWatcher trailing-edge debounce', () => {
+  let watcher;
+
+  beforeEach(() => {
+    cleanup(STATUS_FILE);
+    cleanup(STATUS_FILE + '.tmp');
+  });
+
+  afterEach(() => {
+    // stop() sets _running=false and clears all timers — prevents a re-armed
+    // trailing timer from firing into a later test's STATUS_FILE assertions.
+    if (watcher) { watcher.stop(); watcher = null; }
+  });
+
+  test('a rate-limit line appended DURING the debounce window is not swallowed', async () => {
+    const debounceMs = 60;
+    watcher = new ProcessWatcher({ debounceMs });
+    watcher._running = true;
+
+    // Baseline file, already tracked (as start() pre-populates sizes).
+    const f = tmpFile('{"type":"assistant","message":"hi"}\n');
+    watcher._fileSizes[f] = fs.statSync(f).size;
+
+    // Benign append -> leading-edge scan, timer armed, nothing detected.
+    fs.appendFileSync(f, '{"type":"assistant","message":"still working"}\n');
+    watcher._handleChange(f);
+    expect(fs.existsSync(STATUS_FILE)).toBe(false);
+
+    // Genuine metadata event appended INSIDE the window. The old code dropped
+    // this (return without rescheduling); the trailing edge must rescan it.
+    fs.appendFileSync(f, JSON.stringify(GENUINE_METADATA_ENTRY) + '\n');
+    watcher._handleChange(f);
+
+    // Status must be written by the trailing rescan within <= 2x debounceMs.
+    const deadline = Date.now() + debounceMs * 2 + 250;
+    while (!fs.existsSync(STATUS_FILE) && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 10));
+    }
+    expect(fs.existsSync(STATUS_FILE)).toBe(true);
+    const status = JSON.parse(fs.readFileSync(STATUS_FILE, 'utf8'));
+    expect(status.detected).toBe(true);
+    expect(status.detected_via).toBe('metadata');
+    cleanup(f);
+  });
+
+  test('a burst of rapid changes is scan-rate capped, not scanned once per event', async () => {
+    const debounceMs = 40;
+    watcher = new ProcessWatcher({ debounceMs });
+    watcher._running = true;
+
+    const f = tmpFile('{"type":"assistant","message":"hi"}\n');
+    watcher._fileSizes[f] = fs.statSync(f).size;
+
+    const scanSpy = jest.spyOn(watcher, '_scanChanged').mockImplementation(() => {});
+
+    const durationMs = 200;
+    const start = Date.now();
+    let events = 0;
+    await new Promise(resolve => {
+      const iv = setInterval(() => {
+        watcher._handleChange(f);
+        events++;
+        if (Date.now() - start >= durationMs) {
+          clearInterval(iv);
+          resolve();
+        }
+      }, 10);
+    });
+    // Allow the final trailing rescan to fire.
+    await new Promise(r => setTimeout(r, debounceMs + 60));
+
+    // Uncapped would scan once per event (~20). The debounce caps scans near
+    // duration/debounceMs + a couple (leading + trailing edges).
+    const upperBound = Math.ceil(durationMs / debounceMs) + 3;
+    expect(scanSpy.mock.calls.length).toBeLessThanOrEqual(upperBound);
+    // More than the single leading scan proves trailing rescans do fire.
+    expect(scanSpy.mock.calls.length).toBeGreaterThan(1);
+    cleanup(f);
   });
 });

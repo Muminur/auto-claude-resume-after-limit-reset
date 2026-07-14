@@ -50,6 +50,38 @@ describe('Pattern Externalization', () => {
     }
   });
 
+  // 2026-07-14 incident corpus: config-manager's rateLimitPatterns already carries
+  // a minutes-aware resets group, and its unanchored substring matching means the
+  // reset-time tail alone matches the full sentence regardless of the "session"/
+  // "weekly" wording. These are regression locks, not alternation tests.
+  it('should match the 2026-07-14 session/weekly-limit incident corpus', () => {
+    const { getCompiledPatterns } = require('../src/modules/config-manager');
+    const { rateLimitPatterns } = getCompiledPatterns();
+    const testMessages = [
+      "You've hit your session limit" + ' · resets 5:30pm (Asia/Dhaka)',
+      "You've hit your weekly limit" + ' · resets 10am (Asia/Dhaka)',
+      'You’ve hit your session limit' + ' · resets 5:30pm (Asia/Dhaka)',
+      'resets 5:30pm (Asia/Dhaka)'
+    ];
+    for (const msg of testMessages) {
+      const matched = rateLimitPatterns.some(p => p.test(msg));
+      expect(matched).toBe(true);
+    }
+  });
+
+  it('should not match unrelated "limit" prose', () => {
+    const { getCompiledPatterns } = require('../src/modules/config-manager');
+    const { rateLimitPatterns } = getCompiledPatterns();
+    const testMessages = [
+      'The limit is 5 requests per hour',
+      "You've hit your stride"
+    ];
+    for (const msg of testMessages) {
+      const matched = rateLimitPatterns.some(p => p.test(msg));
+      expect(matched).toBe(false);
+    }
+  });
+
   it('should have pattern arrays in DEFAULT_CONFIG', () => {
     const { DEFAULT_CONFIG } = require('../src/modules/config-manager');
     expect(DEFAULT_CONFIG.patterns).toBeDefined();

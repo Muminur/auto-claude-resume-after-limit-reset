@@ -23,7 +23,7 @@ const HOOK_HEARTBEAT_FILE = path.join(STATUS_DIR, 'hook-heartbeat.json');
 
 // Only match ACTUAL API rate limit errors, not conversational mentions
 const RATE_LIMIT_PATTERNS = [
-  /You['‘’]ve hit your (?:usage |monthly spend )?limit/i,
+  /You['‘’]ve hit your (?:usage |monthly spend |session |weekly )?limit/i,
   /You’re out of extra usage/i,
   /You['‘’]ve hit your org[‘’]s monthly usage limit/i,
   /monthly spend limit/i,
@@ -34,6 +34,11 @@ const RATE_LIMIT_PATTERNS = [
   /resets\s+(\d+)(?::(\d+))?(am|pm)\s*\(([^)]+)\)/i,
   /too many requests/i,
 ];
+
+// Server-side 429s ("not your usage limit") are transient API throttles,
+// not usage limits — there is no reset to wait for. Mirrors
+// SERVER_SIDE_LIMIT_PATTERN in src/watcher/process-watcher.js.
+const SERVER_SIDE_LIMIT_PATTERN = /not your usage limit/i;
 
 // Patterns that indicate conversational mention, NOT a real rate limit
 const FALSE_POSITIVE_PATTERNS = [
@@ -54,16 +59,31 @@ const TIME_PATTERNS = {
   isoTimestamp: /(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z)/i,
 };
 
-function parseResetTime(message) {
+/**
+ * Resolve a rate-limit message's reset time.
+ *
+ * @param {string} message - the rate-limit message text
+ * @param {Date|string} [refDate] - the instant the reset is resolved against.
+ *   Genuine metadata events carry a top-level ISO `timestamp`; the catch-up
+ *   scan passes it so an already-passed "resets 5:30pm" stays on the event's
+ *   day instead of rolling a full day forward off whenever it was scanned.
+ *   Absent or unparseable => now (unchanged live-detection behavior).
+ */
+function parseResetTime(message, refDate) {
+  let ref;
+  if (refDate instanceof Date) ref = refDate;
+  else if (refDate) ref = new Date(refDate);
+  else ref = new Date();
+  if (isNaN(ref.getTime())) ref = new Date();
+
   const resetMatch = message.match(TIME_PATTERNS.resetTime);
   if (resetMatch) {
     const [, hour, minute, ampm, timezone] = resetMatch;
-    const now = new Date();
     let resetHour = parseInt(hour, 10);
     const resetMinute = minute ? parseInt(minute, 10) : 0;
     if (ampm.toLowerCase() === 'pm' && resetHour !== 12) resetHour += 12;
     else if (ampm.toLowerCase() === 'am' && resetHour === 12) resetHour = 0;
-    const resetDate = new Date(now);
+    const resetDate = new Date(ref);
     resetDate.setHours(resetHour, resetMinute, 0, 0);
     // Apply the named timezone offset so the reset time is UTC-correct regardless of local TZ
     try {
@@ -74,14 +94,14 @@ function parseResetTime(message) {
       const localOffsetMs = -resetDate.getTimezoneOffset() * 60000;
       resetDate.setTime(resetDate.getTime() + (localOffsetMs - tzOffsetMs));
     } catch { /* invalid IANA name — use local time as-is */ }
-    if (resetDate <= now) resetDate.setDate(resetDate.getDate() + 1);
+    if (resetDate <= ref) resetDate.setDate(resetDate.getDate() + 1);
     return { reset_time: resetDate.toISOString(), timezone: timezone.trim() };
   }
 
   const tryAgainMatch = message.match(TIME_PATTERNS.tryAgainIn);
   if (tryAgainMatch) {
     const [, amount, unit] = tryAgainMatch;
-    const resetDate = new Date();
+    const resetDate = new Date(ref);
     const n = parseInt(amount, 10);
     if (unit.toLowerCase().startsWith('hour')) resetDate.setHours(resetDate.getHours() + n);
     else if (unit.toLowerCase().startsWith('minute')) resetDate.setMinutes(resetDate.getMinutes() + n);
@@ -94,7 +114,7 @@ function parseResetTime(message) {
     return { reset_time: isoMatch[1], timezone: 'UTC' };
   }
 
-  const defaultReset = new Date();
+  const defaultReset = new Date(ref);
   defaultReset.setHours(defaultReset.getHours() + 1);
   return { reset_time: defaultReset.toISOString(), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC' };
 }
@@ -142,6 +162,27 @@ function analyzeTranscriptTail(transcriptPath) {
       entry = JSON.parse(line);
     } catch {
       continue;
+    }
+
+    // Metadata gate (highest confidence, checked BEFORE the field-scoped
+    // scan below): the CLI marks genuine limit events with
+    // `type:"assistant"`, `error:"rate_limit"`, `isApiErrorMessage` and
+    // `apiErrorStatus:429`. Prose cannot fake these fields, so the
+    // FALSE_POSITIVE blocklist does not apply on this path. Mirrors
+    // classifyEntry in src/watcher/process-watcher.js.
+    if (entry.type === 'assistant' && entry.error === 'rate_limit' &&
+        entry.isApiErrorMessage && entry.apiErrorStatus === 429) {
+      const content = entry.message && entry.message.content;
+      const metaText = (Array.isArray(content) && content[0] && typeof content[0].text === 'string')
+        ? content[0].text
+        : '';
+      if (metaText && !SERVER_SIDE_LIMIT_PATTERN.test(metaText)) {
+        rateLimitMessage = metaText.substring(0, 500);
+        break;
+      }
+      // Malformed message.content or a server-side 429 — not a detection
+      // via metadata. Fall through to the field-scoped scan below (harmless:
+      // the bare 'rate_limit' string matches no RATE_LIMIT_PATTERNS).
     }
 
     // ONLY check error-specific fields — NOT full entry or assistant/user content

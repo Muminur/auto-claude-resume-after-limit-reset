@@ -17,6 +17,38 @@ const {
   parseResetTime
 } = require('../hooks/rate-limit-hook');
 
+// --- T2 (2026-07-14 incident fix) test helpers -----------------------------
+// jest.mock('fs') above replaces the whole module for this file. These
+// helpers write REAL transcript files to a real temp dir, then point the
+// mocked fs.existsSync/readFileSync at the real filesystem so
+// analyzeTranscriptTail (exported as `analyzeTranscript`) reads genuine
+// on-disk JSONL content instead of a hand-rolled mock return value.
+const REAL_FS = jest.requireActual('fs');
+
+function writeRealTranscript(lines) {
+  const filePath = path.join(
+    os.tmpdir(),
+    `rate-limit-hook-test-${Date.now()}-${Math.random().toString(36).slice(2)}.jsonl`
+  );
+  REAL_FS.writeFileSync(filePath, lines.join('\n'), 'utf8');
+  fs.existsSync.mockImplementation(p => REAL_FS.existsSync(p));
+  fs.readFileSync.mockImplementation((p, enc) => REAL_FS.readFileSync(p, enc));
+  return filePath;
+}
+
+function cleanupRealTranscript(filePath) {
+  if (filePath && REAL_FS.existsSync(filePath)) {
+    REAL_FS.unlinkSync(filePath);
+  }
+}
+
+// Fixture hygiene: build full "You've hit your ... limit · resets ..."
+// sentences via concatenation so raw source bytes never contain one
+// contiguous matchable string.
+function limitText(apostrophe, kindPrefix, resetClause) {
+  return 'You' + apostrophe + 've hit your ' + kindPrefix + 'limit' + ' · resets ' + resetClause;
+}
+
 describe('rate-limit-hook - Subagent Transcript Scanning', () => {
   const mockHomeDir = os.homedir();
   const mockSessionId = 'test-session-123';
@@ -825,6 +857,278 @@ describe('rate-limit-hook - Subagent Transcript Scanning', () => {
       expect(result).not.toBeNull();
       expect(result.detected).toBe(true);
     });
+  });
+
+  // --- T2 additions (2026-07-14 incident fix): F3 metadata gate + F4 prose ---
+  describe('F3 — metadata gate: genuine rate_limit shape', () => {
+    let tmpFile;
+
+    afterEach(() => {
+      cleanupRealTranscript(tmpFile);
+      tmpFile = null;
+    });
+
+    it('detects the genuine session-limit metadata event as the LAST entry of a multi-line tail', () => {
+      // Mirrors the real incident: benign entries precede the limit event,
+      // which lands as the final write before the session stalls.
+      const benignLines = [
+        JSON.stringify({ type: 'user', message: { role: 'user', content: 'keep going' } }),
+        JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Sure, working on it.' }] } }),
+      ];
+      const entry = {
+        type: 'assistant',
+        error: 'rate_limit',
+        isApiErrorMessage: true,
+        apiErrorStatus: 429,
+        message: {
+          role: 'assistant',
+          content: [{
+            type: 'text',
+            text: limitText("'", 'session ', '5:30pm (Asia/Dhaka)')
+          }]
+        }
+      };
+      tmpFile = writeRealTranscript([...benignLines, JSON.stringify(entry)]);
+
+      const result = analyzeTranscript(tmpFile);
+
+      expect(result).not.toBeNull();
+      expect(result.detected).toBe(true);
+      expect(result.message).toContain('session');
+      // reset_time is an ISO string (Z-suffixed, always UTC) — check the
+      // minutes field textually so this doesn't depend on the CI machine's
+      // local timezone.
+      expect(result.reset_time).toMatch(/T\d{2}:30:00/);
+      expect(new Date(result.reset_time).getTime()).toBeGreaterThan(Date.now());
+    });
+
+    it('does NOT apply the FALSE_POSITIVE blocklist on the metadata path (prose cannot fake these fields)', () => {
+      // content[0].text also contains a false-positive phrase ("rate limit
+      // detection") that would suppress a prose-path match — the metadata
+      // gate must still fire because it never consults isRealRateLimit/the
+      // blocklist for this shape.
+      const entry = {
+        type: 'assistant',
+        error: 'rate_limit',
+        isApiErrorMessage: true,
+        apiErrorStatus: 429,
+        message: {
+          role: 'assistant',
+          content: [{
+            type: 'text',
+            text: limitText("'", 'session ', '5:30pm (Asia/Dhaka)') + ' (note: rate limit detection tested fine earlier today)'
+          }]
+        }
+      };
+      tmpFile = writeRealTranscript([JSON.stringify(entry)]);
+
+      const result = analyzeTranscript(tmpFile);
+
+      expect(result).not.toBeNull();
+      expect(result.detected).toBe(true);
+    });
+
+    it('returns null for a server-side 429 ("not your usage limit") even with genuine metadata fields', () => {
+      const entry = {
+        type: 'assistant',
+        error: 'rate_limit',
+        isApiErrorMessage: true,
+        apiErrorStatus: 429,
+        message: {
+          role: 'assistant',
+          content: [{
+            type: 'text',
+            text: 'API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited'
+          }]
+        }
+      };
+      tmpFile = writeRealTranscript([JSON.stringify(entry)]);
+
+      const result = analyzeTranscript(tmpFile);
+
+      expect(result).toBeNull();
+    });
+
+    it('does not crash and falls through gracefully when message.content is malformed or missing', () => {
+      const malformedEntries = [
+        { type: 'assistant', error: 'rate_limit', isApiErrorMessage: true, apiErrorStatus: 429 }, // no message at all
+        { type: 'assistant', error: 'rate_limit', isApiErrorMessage: true, apiErrorStatus: 429, message: {} }, // no content
+        { type: 'assistant', error: 'rate_limit', isApiErrorMessage: true, apiErrorStatus: 429, message: { content: [] } }, // empty array
+        { type: 'assistant', error: 'rate_limit', isApiErrorMessage: true, apiErrorStatus: 429, message: { content: [{ type: 'text' }] } }, // missing text
+        { type: 'assistant', error: 'rate_limit', isApiErrorMessage: true, apiErrorStatus: 429, message: { content: 'not-an-array' } }, // content not an array
+      ];
+      tmpFile = writeRealTranscript(malformedEntries.map(e => JSON.stringify(e)));
+
+      expect(() => analyzeTranscript(tmpFile)).not.toThrow();
+      expect(analyzeTranscript(tmpFile)).toBeNull();
+    });
+  });
+
+  describe('F4 — prose pattern: session/weekly + curly-apostrophe variants', () => {
+    let tmpFile;
+
+    afterEach(() => {
+      cleanupRealTranscript(tmpFile);
+      tmpFile = null;
+    });
+
+    it('detects "session limit" prose on a system-type entry', () => {
+      const entry = { type: 'system', content: limitText("'", 'session ', '9pm (UTC)') };
+      tmpFile = writeRealTranscript([JSON.stringify(entry)]);
+
+      const result = analyzeTranscript(tmpFile);
+
+      expect(result).not.toBeNull();
+      expect(result.detected).toBe(true);
+    });
+
+    it('detects "weekly limit" prose on a system-type entry', () => {
+      const entry = { type: 'system', content: limitText("'", 'weekly ', '10am (Asia/Dhaka)') };
+      tmpFile = writeRealTranscript([JSON.stringify(entry)]);
+
+      const result = analyzeTranscript(tmpFile);
+
+      expect(result).not.toBeNull();
+      expect(result.detected).toBe(true);
+    });
+
+    it('detects the curly-apostrophe "session limit" prose variant', () => {
+      const entry = { type: 'system', content: limitText('’', 'session ', '10am (Asia/Dhaka)') };
+      tmpFile = writeRealTranscript([JSON.stringify(entry)]);
+
+      const result = analyzeTranscript(tmpFile);
+
+      expect(result).not.toBeNull();
+      expect(result.detected).toBe(true);
+    });
+
+    it('detects the curly-apostrophe "weekly limit" prose variant', () => {
+      const entry = { type: 'system', content: limitText('’', 'weekly ', '10am (Asia/Dhaka)') };
+      tmpFile = writeRealTranscript([JSON.stringify(entry)]);
+
+      const result = analyzeTranscript(tmpFile);
+
+      expect(result).not.toBeNull();
+      expect(result.detected).toBe(true);
+    });
+
+    it('keeps the FALSE_POSITIVE blocklist intact for the widened prose pattern (does not weaken it)', () => {
+      const text = 'Reminder: fix rate limit detection so the new ' +
+        limitText("'", 'session ', '9pm (UTC)') + ' case works.';
+      const entry = { type: 'system', content: text };
+      tmpFile = writeRealTranscript([JSON.stringify(entry)]);
+
+      const result = analyzeTranscript(tmpFile);
+
+      expect(result).toBeNull();
+    });
+
+    it('does not detect new session/weekly prose variants inside a tool_result file-dump (false-positive protection preserved)', () => {
+      const poisonText = '1→ const MSG = "' + limitText("'", 'session ', '9pm (Asia/Dhaka)') +
+        '"; // also mentions ' + limitText("'", 'weekly ', '10am (Asia/Dhaka)');
+      const entry = {
+        type: 'user',
+        message: { role: 'user', content: [{ type: 'tool_result', content: poisonText }] }
+      };
+      tmpFile = writeRealTranscript([JSON.stringify(entry)]);
+
+      const result = analyzeTranscript(tmpFile);
+
+      expect(result).toBeNull();
+    });
+  });
+
+  describe('Stop-payload gate — reachable without a stop_reason field', () => {
+    let tmpFile;
+
+    afterEach(() => {
+      cleanupRealTranscript(tmpFile);
+      tmpFile = null;
+    });
+
+    it("replicates main()'s gate logic: an absent stop_reason must not skip detection", () => {
+      // main() does: const stopReason = input.stop_reason || '';
+      // if (stopReason && stopReason !== 'rate_limit' && stopReason !== 'error') { skip }
+      // main() itself reads process.stdin and isn't exported, so the gate
+      // condition is exercised directly here at the unit level.
+      const inputWithoutStopReason = { transcript_path: '/some/path' };
+      const stopReason = inputWithoutStopReason.stop_reason || '';
+      const wouldSkip = Boolean(stopReason && stopReason !== 'rate_limit' && stopReason !== 'error');
+
+      expect(wouldSkip).toBe(false);
+    });
+
+    it('analyzeTranscriptTail has no stop_reason dependency and stays reachable, returning a detection', () => {
+      const entry = {
+        type: 'assistant',
+        error: 'rate_limit',
+        isApiErrorMessage: true,
+        apiErrorStatus: 429,
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: limitText("'", '', '7pm (UTC)') }]
+        }
+      };
+      tmpFile = writeRealTranscript([JSON.stringify(entry)]);
+
+      const result = analyzeTranscript(tmpFile);
+
+      expect(result).not.toBeNull();
+      expect(result.detected).toBe(true);
+    });
+  });
+});
+
+// --- refDate anchoring (2026-07-14 catch-up incident) ---------------------
+// parseResetTime gains an optional 2nd arg: the reference instant a reset is
+// resolved against. Absent/invalid => now (today's behavior). The catch-up
+// scan must anchor on the EVENT time, not on whenever the daemon restarted,
+// so an already-passed "resets 5:30pm" stays same-day instead of rolling a
+// full day forward and firing a stray continue ~23h later.
+describe('parseResetTime — refDate anchoring', () => {
+  // 5:30pm Asia/Dhaka (UTC+6, no DST) === 11:30 UTC. Built by concatenation so
+  // the raw source bytes never carry a contiguous matchable limit sentence.
+  const resetsClause = 'resets ' + '5:30pm (Asia/Dhaka)';
+
+  it('refDate BEFORE the reset resolves to the SAME day (no roll-forward)', () => {
+    // refDate 2026-07-14T11:00:00Z === 17:00 Dhaka; reset 17:30 === 11:30 UTC,
+    // still 30 min ahead of refDate => same-day.
+    const rt = parseResetTime(resetsClause, '2026-07-14T11:00:00.000Z');
+    expect(rt.reset_time).toBe('2026-07-14T11:30:00.000Z');
+    expect(rt.timezone).toBe('Asia/Dhaka');
+  });
+
+  it('refDate AFTER the reset rolls forward exactly one day', () => {
+    // refDate 2026-07-14T11:45:00Z === 17:45 Dhaka; reset 17:30 already passed.
+    const rt = parseResetTime(resetsClause, '2026-07-14T11:45:00.000Z');
+    expect(rt.reset_time).toBe('2026-07-15T11:30:00.000Z');
+  });
+
+  it('accepts a Date object as refDate', () => {
+    const rt = parseResetTime(resetsClause, new Date('2026-07-14T11:00:00.000Z'));
+    expect(rt.reset_time).toBe('2026-07-14T11:30:00.000Z');
+  });
+
+  it('with NO refDate, behavior is unchanged (anchored on now, future-rolled)', () => {
+    const rt = parseResetTime(resetsClause);
+    expect(new Date(rt.reset_time).getTime()).toBeGreaterThan(Date.now());
+    expect(new Date(rt.reset_time).getUTCMinutes()).toBe(30);
+  });
+
+  it('with an INVALID refDate, falls back to now (unchanged behavior)', () => {
+    const rt = parseResetTime(resetsClause, 'not-a-date');
+    expect(new Date(rt.reset_time).getTime()).toBeGreaterThan(Date.now());
+    expect(new Date(rt.reset_time).getUTCMinutes()).toBe(30);
+  });
+
+  it('tryAgainIn anchors on refDate (event-relative, not scan-relative)', () => {
+    const rt = parseResetTime('try again in ' + '30 minutes', '2026-07-14T11:00:00.000Z');
+    expect(rt.reset_time).toBe('2026-07-14T11:30:00.000Z');
+  });
+
+  it('the default (+1h) fallback anchors on refDate', () => {
+    const rt = parseResetTime('a message with no parseable clock time', '2026-07-14T11:00:00.000Z');
+    expect(rt.reset_time).toBe('2026-07-14T12:00:00.000Z');
   });
 });
 

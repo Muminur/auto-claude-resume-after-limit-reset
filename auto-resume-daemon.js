@@ -27,8 +27,10 @@ const { deliverResume } = require('./src/delivery/tiered-delivery');
 const { verifyResumeByTranscript } = require('./src/verification/transcript-verifier');
 const { RateLimitQueue } = require('./src/queue/rate-limit-queue');
 // Shared active-detection update rule — the same helper the process watcher's
-// writeStatus uses, so the poller and the watcher stay in lockstep.
-const { shouldReplaceActiveDetection } = require('./src/watcher/process-watcher');
+// writeStatus uses, so the poller and the watcher stay in lockstep. scanFileTail
+// is the watcher's metadata-first, field-scoped scanner: the transcript poller
+// reuses it so it finally sees the genuine metadata shape the Stop hook missed.
+const { shouldReplaceActiveDetection, scanFileTail } = require('./src/watcher/process-watcher');
 
 let hmacIntegrity = null;
 try {
@@ -76,7 +78,7 @@ try {
 
 let metricsServer = null;
 
-const VERSION = '1.23.1';
+const VERSION = '1.24.0';
 const HOME_DIR = os.homedir();
 const BASE_DIR = path.join(HOME_DIR, '.claude', 'auto-resume');
 const STATUS_FILE = path.join(BASE_DIR, 'status.json');
@@ -85,6 +87,10 @@ const LOG_FILE = path.join(BASE_DIR, 'daemon.log');
 const HEARTBEAT_FILE = path.join(BASE_DIR, 'heartbeat.json');
 const HOOK_HEARTBEAT_FILE = path.join(BASE_DIR, 'hook-heartbeat.json');
 const LOCK_FILE = path.join(BASE_DIR, 'daemon.lock');
+// Records the last reset the daemon handled (detected -> cleared). Gates the
+// transcript poller so an already-resumed event is never re-detected/re-resumed,
+// most importantly after a restart when the poller's in-memory offset map is empty.
+const LAST_HANDLED_FILE = path.join(BASE_DIR, 'last-handled-reset.json');
 
 // ANSI color codes
 const colors = {
@@ -122,6 +128,10 @@ let dashboard = null;  // Dashboard integration instance
 let processWatcher = null;  // Process watcher for transcript file monitoring
 let currentQueueEntryId = null;
 let _isResumeInProgress = false;
+// Transcript poller per-file byte offset. Like the watcher, the poller reads
+// only bytes appended since it last looked, so it cannot re-detect (and
+// re-resume) an event it already scanned. Reset only on daemon restart.
+let _pollFileSizes = {};
 
 /**
  * Safe stdout write - handles EPIPE errors when running detached
@@ -897,10 +907,92 @@ function triggerResume() {
 }
 
 /**
+ * Persist the reset just handled so the transcript poller won't re-detect and
+ * re-resume the same event. Keyed on the message string (not just reset_time):
+ * parseResetTime rolls a past reset forward to tomorrow, so after the reset
+ * boundary the same transcript line yields a different reset_time — but the
+ * same message. The message is the stable identity across that roll-forward.
+ *
+ * @param {string|null} message - the handled rate-limit message
+ * @param {string|null} resetTimeISO - the handled reset time (belt-and-suspenders)
+ */
+function writeLastHandledReset(message, resetTimeISO) {
+  if (!message && !resetTimeISO) return;
+  try {
+    fs.mkdirSync(BASE_DIR, { recursive: true });
+    const tmp = LAST_HANDLED_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({
+      message: message || null,
+      reset_time: resetTimeISO || null,
+      handled_at: new Date().toISOString(),
+    }), 'utf8');
+    fs.renameSync(tmp, LAST_HANDLED_FILE);
+  } catch (err) {
+    log('debug', `Failed to write last-handled-reset marker: ${err.message}`);
+  }
+}
+
+/**
+ * Read the last-handled-reset marker, or null if absent/unreadable.
+ */
+function readLastHandledReset() {
+  try {
+    if (!fs.existsSync(LAST_HANDLED_FILE)) return null;
+    const d = JSON.parse(fs.readFileSync(LAST_HANDLED_FILE, 'utf8'));
+    return (d && (d.message || d.reset_time)) ? d : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Capture the currently-active status (top-level or first queue entry) into the
+ * last-handled marker. Called wherever status.json transitions detected->cleared
+ * (clearStatus / resetStatus) so both the poller's catch-up and its interval can
+ * recognise an already-handled event.
+ */
+function recordHandledResetFromStatus() {
+  try {
+    if (!fs.existsSync(STATUS_FILE)) return;
+    const status = JSON.parse(fs.readFileSync(STATUS_FILE, 'utf8'));
+    let message = status && typeof status.message === 'string' ? status.message : null;
+    let resetTime = status && status.reset_time ? status.reset_time : null;
+    if ((!message || !resetTime) && status && Array.isArray(status.queue)) {
+      const active = status.queue.find(e => e && e.reset_time);
+      if (active) {
+        message = message || (typeof active.message === 'string' ? active.message : null);
+        resetTime = resetTime || active.reset_time || null;
+      }
+    }
+    if (message || resetTime) writeLastHandledReset(message, resetTime);
+  } catch (err) {
+    log('debug', `Failed to record handled reset: ${err.message}`);
+  }
+}
+
+/**
+ * Whether a freshly detected event was already handled (and must not be
+ * re-resumed by the poller). Same gate for the catch-up and interval passes.
+ * Matches on the message string (stable across parseResetTime's roll-forward)
+ * OR a reset within 60s of the handled one. Over-blocking is benign: the poller
+ * is the redundant net, so a genuinely new same-text limit is still caught live
+ * by the watcher/hook.
+ */
+function isAlreadyHandled(marker, adapted) {
+  if (!marker || !adapted) return false;
+  if (marker.message && adapted.message && marker.message === adapted.message) return true;
+  if (marker.reset_time && !shouldReplaceActiveDetection(marker.reset_time, adapted.reset_time)) return true;
+  return false;
+}
+
+/**
  * Clear status file
  */
 function clearStatus() {
   try {
+    // Record what we're clearing first, so the poller won't re-detect and
+    // re-resume this same event (esp. after a restart).
+    recordHandledResetFromStatus();
     if (currentQueueEntryId) {
       const queue = new RateLimitQueue(STATUS_FILE);
       queue.updateEntryStatus(currentQueueEntryId, 'completed');
@@ -941,6 +1033,9 @@ function resetStatus() {
       }
     }
 
+    // A manual reset counts as handling the event — record it so the poller
+    // won't re-detect and re-resume it after a restart.
+    recordHandledResetFromStatus();
     // Clear the status file
     fs.unlinkSync(STATUS_FILE);
     log('success', 'Rate limit status has been reset.');
@@ -1593,12 +1688,155 @@ function decideTranscriptPollWrite(currentStatus, result, opts = {}) {
     message: result.message,
     detection_source: 'transcript_poll',
   };
+  // M5: carry the detection provenance ('metadata'|'prose') from scanFileTail.
+  if (result.detected_via) status.detected_via = result.detected_via;
   return { write: true, reason: active ? 'update-active' : 'new', status };
 }
 
+// Poller tuning. The poller reads a 64KB tail (M4) — larger than the watcher's
+// 16KB offset reads — so a rate-limit burst near the end of a stalled transcript
+// is not missed. The steady-state interval only looks at files touched in the
+// last 10 min; the one-shot startup catch-up looks back the full 2h stale window
+// (M2) so an event written while the daemon was down is still recovered.
+const POLL_TAIL_BYTES = 64 * 1024;
+const POLL_INTERVAL_WINDOW_MS = 10 * 60 * 1000;
+const POLL_CATCHUP_WINDOW_MS = 2 * 60 * 60 * 1000;
+const POLL_MAX_FILES = 8;
+
 /**
- * Redundant transcript polling — scans recent transcripts for rate limit
- * patterns as a fallback when the Stop hook doesn't fire.
+ * Collect .jsonl transcripts modified within `windowMs`, newest first, capped at
+ * POLL_MAX_FILES. Walks the projects tree (depth-limited). Returns
+ * [{ file, mtimeMs, size }].
+ */
+function collectRecentTranscripts(projectsDir, windowMs) {
+  const cutoff = Date.now() - windowMs;
+  const found = [];
+  const scanDir = (dir, depth = 0) => {
+    if (depth > 3) return; // Don't go too deep
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (e) {
+      log('debug', `[POLL] Cannot read directory ${dir}: ${e.message}`);
+      return;
+    }
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        scanDir(fullPath, depth + 1);
+      } else if (entry.name.endsWith('.jsonl')) {
+        try {
+          const stats = fs.statSync(fullPath);
+          if (stats.mtimeMs >= cutoff) {
+            found.push({ file: fullPath, mtimeMs: stats.mtimeMs, size: stats.size });
+          }
+        } catch (e) { log('debug', `[POLL] Cannot stat transcript file ${fullPath}: ${e.message}`); }
+      }
+    }
+  };
+  scanDir(projectsDir);
+  found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return found.slice(0, POLL_MAX_FILES);
+}
+
+/**
+ * Offset-aware scan of one transcript. First sight of a file scans its 64KB
+ * tail; thereafter only the bytes appended since last time are scanned. The
+ * offset is recorded BEFORE returning (even when a detection is found) so the
+ * same bytes are never scanned twice — this is what breaks the re-detection
+ * loop after a resume. Returns the C1 adapter shape ({ detected: true, ... })
+ * or null. parseResetTime was already applied inside scanFileTail — never
+ * re-applied here.
+ */
+function scanTranscriptOffsetAware(file, size) {
+  const lastSize = _pollFileSizes[file];
+  let startOffset = null; // null => scanFileTail reads the 64KB tail (first sight)
+  if (typeof lastSize === 'number') {
+    if (size <= lastSize) {
+      _pollFileSizes[file] = size; // truncated/rotated or unchanged — nothing new
+      return null;
+    }
+    startOffset = lastSize; // only the appended bytes
+  }
+  _pollFileSizes[file] = size;
+  const raw = scanFileTail(file, POLL_TAIL_BYTES, startOffset);
+  if (!raw) return null;
+  return { detected: true, ...raw };
+}
+
+/**
+ * One transcript-polling pass over the recent files. Scans newest-first and
+ * stops at the first ACTIONABLE (non-stale, not-already-handled) detection —
+ * a stale event in a newer file must not mask a fresh one in an older file.
+ * Writes status.json atomically when a new/updated detection is found.
+ *
+ * @param {object} [opts]
+ * @param {number} [opts.windowMs] - freshness window (10 min interval / 2h catch-up)
+ * @returns {{ wrote: boolean, reason: string, file: string|null }}
+ */
+function runTranscriptPollPass(opts = {}) {
+  const windowMs = opts.windowMs != null ? opts.windowMs : POLL_INTERVAL_WINDOW_MS;
+  const projectsDir = path.join(HOME_DIR, '.claude', 'projects');
+  if (!fs.existsSync(projectsDir)) return { wrote: false, reason: 'no-projects-dir', file: null };
+
+  // An active detection no longer short-circuits the poll: we still scan, then
+  // apply the shared update rule so a genuine event with a materially different
+  // reset can overwrite a bogus one (see decideTranscriptPollWrite).
+  const currentStatus = readStatus();
+  const staleThresholdMs = getConfigValue('daemon.staleThresholdHours', 2) * 60 * 60 * 1000;
+  const marker = readLastHandledReset();
+
+  let outcome = { wrote: false, reason: 'no-detection', file: null };
+
+  for (const { file, size } of collectRecentTranscripts(projectsDir, windowMs)) {
+    let adapted;
+    try {
+      adapted = scanTranscriptOffsetAware(file, size);
+    } catch (e) {
+      log('debug', `[POLL] Transcript scan error for ${file}: ${e.message}`);
+      continue;
+    }
+    if (!adapted) continue;
+
+    // A >2h-old limit in a newer file must not mask a fresh one in an older
+    // file — keep scanning (this file's offset is already recorded).
+    if (isResetTimeStale(adapted.reset_time, staleThresholdMs)) {
+      log('debug', '[POLL] Ignoring stale rate limit (reset_time is more than 2h in the past)');
+      outcome = { wrote: false, reason: 'stale', file };
+      continue;
+    }
+
+    // Already resumed (possibly before a restart): the offset above already
+    // advanced past these bytes, so this only fires on the first sighting.
+    if (isAlreadyHandled(marker, adapted)) {
+      log('debug', '[POLL] Skipping already-handled reset (marker match)');
+      outcome = { wrote: false, reason: 'already-handled', file };
+      continue;
+    }
+
+    // First actionable detection — decide and stop.
+    const decision = decideTranscriptPollWrite(currentStatus, adapted, { staleThresholdMs });
+    if (decision.write) {
+      if (decision.reason === 'update-active') {
+        log('warning', `[POLL] updating active detection: reset ${currentStatus.reset_time} → ${adapted.reset_time}`);
+      } else {
+        log('warning', '[POLL] Rate limit detected via transcript polling (Stop hook may have missed it)');
+      }
+      writeStatusAtomic(decision.status);
+      return { wrote: true, reason: decision.reason, file };
+    }
+    return { wrote: false, reason: decision.reason, file };
+  }
+
+  return outcome;
+}
+
+/**
+ * Redundant transcript polling — scans recent transcripts (metadata-first, via
+ * the watcher's scanFileTail) as a fallback when the Stop hook doesn't fire.
+ * Runs a one-shot 2h catch-up at startup (M2), then every 30s over a 10-min
+ * window. Offset-aware + last-handled marker keep it from re-resuming an event
+ * it (or another component) already handled.
  */
 function startTranscriptPolling() {
   const enabled = getConfigValue('daemon.transcriptPolling', true);
@@ -1607,91 +1845,20 @@ function startTranscriptPolling() {
     return;
   }
 
-  // Try to import the rate-limit-hook's analyzeTranscript function
-  let analyzeTranscript = null;
-  let parseResetTime = null;
+  // One-shot startup catch-up over the full 2h stale window: recovers a limit
+  // event written while the daemon was down/stale (the incident's 18:14 gap).
   try {
-    // Try plugin root first, then manual install location
-    const hookPaths = [
-      path.join(__dirname, 'hooks', 'rate-limit-hook.js'),
-      path.join(HOME_DIR, '.claude', 'hooks', 'rate-limit-hook.js'),
-    ];
-    for (const hookPath of hookPaths) {
-      if (fs.existsSync(hookPath)) {
-        const hookModule = require(hookPath);
-        analyzeTranscript = hookModule.analyzeTranscript;
-        parseResetTime = hookModule.parseResetTime;
-        break;
-      }
+    const catchupResult = runTranscriptPollPass({ windowMs: POLL_CATCHUP_WINDOW_MS });
+    if (catchupResult.wrote) {
+      log('warning', `[POLL] Startup catch-up found an unhandled rate limit in ${path.basename(catchupResult.file)}`);
     }
   } catch (e) {
-    log('debug', `Could not import rate-limit-hook module: ${e.message}`);
+    log('debug', `[POLL] Startup catch-up scan error: ${e.message}`);
   }
 
-  if (!analyzeTranscript) {
-    log('debug', 'Transcript polling unavailable (hook module not found)');
-    return;
-  }
-
-  transcriptPollInterval = setInterval(async () => {
+  transcriptPollInterval = setInterval(() => {
     try {
-      // An active detection no longer short-circuits the poll: we still scan,
-      // then apply the shared update rule so a genuine event with a materially
-      // different reset can overwrite a bogus one (see decideTranscriptPollWrite).
-      const currentStatus = readStatus();
-
-      // Find the most recent transcript file
-      const projectsDir = path.join(HOME_DIR, '.claude', 'projects');
-      if (!fs.existsSync(projectsDir)) return;
-
-      let latestFile = null;
-      let latestMtime = 0;
-
-      // Walk project directories to find most recent .jsonl
-      const scanDir = (dir, depth = 0) => {
-        if (depth > 3) return; // Don't go too deep
-        try {
-          const entries = fs.readdirSync(dir, { withFileTypes: true });
-          for (const entry of entries) {
-            const fullPath = path.join(dir, entry.name);
-            if (entry.isDirectory()) {
-              scanDir(fullPath, depth + 1);
-            } else if (entry.name.endsWith('.jsonl')) {
-              try {
-                const stats = fs.statSync(fullPath);
-                if (stats.mtimeMs > latestMtime) {
-                  latestMtime = stats.mtimeMs;
-                  latestFile = fullPath;
-                }
-              } catch (e) { log('debug', `[POLL] Cannot stat transcript file ${fullPath}: ${e.message}`); }
-            }
-          }
-        } catch (e) { log('debug', `[POLL] Cannot read directory ${dir}: ${e.message}`); }
-      };
-      scanDir(projectsDir);
-
-      if (!latestFile) return;
-
-      // Only scan transcripts modified in the last 10 minutes
-      if (Date.now() - latestMtime > 10 * 60 * 1000) return;
-
-      const result = await analyzeTranscript(latestFile);
-      const staleThresholdMs = getConfigValue('daemon.staleThresholdHours', 2) * 60 * 60 * 1000;
-      const decision = decideTranscriptPollWrite(currentStatus, result, { staleThresholdMs });
-
-      if (decision.reason === 'stale') {
-        log('debug', '[POLL] Ignoring stale rate limit (reset_time is more than 2h in the past)');
-        return;
-      }
-      if (!decision.write) return;
-
-      if (decision.reason === 'update-active') {
-        log('warning', `[POLL] updating active detection: reset ${currentStatus.reset_time} → ${result.reset_time}`);
-      } else {
-        log('warning', '[POLL] Rate limit detected via transcript polling (Stop hook may have missed it)');
-      }
-      // Atomic write so the normal countdown flow picks it up.
-      writeStatusAtomic(decision.status);
+      runTranscriptPollPass({ windowMs: POLL_INTERVAL_WINDOW_MS });
     } catch (err) {
       log('debug', `[POLL] Transcript scan error: ${err.message}`);
     }
@@ -2804,4 +2971,15 @@ function setResumeInProgress(val) {
   _isResumeInProgress = !!val;
 }
 
-module.exports = { main, isResetTimeStale, shouldClearBeforeVerification, isResumeInProgress, setResumeInProgress, decideTranscriptPollWrite, writeStatusAtomic, decideHookWatchdogWarning };
+/** Test hook: clear the poller's in-memory per-file offset map. */
+function _resetPollState() {
+  _pollFileSizes = {};
+}
+
+module.exports = {
+  main, isResetTimeStale, shouldClearBeforeVerification, isResumeInProgress, setResumeInProgress,
+  decideTranscriptPollWrite, writeStatusAtomic, decideHookWatchdogWarning,
+  runTranscriptPollPass, collectRecentTranscripts, scanTranscriptOffsetAware,
+  isAlreadyHandled, readLastHandledReset, writeLastHandledReset, recordHandledResetFromStatus,
+  clearStatus, resetStatus, _resetPollState,
+};
