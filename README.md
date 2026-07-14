@@ -632,6 +632,31 @@ Patterns are compiled as case-insensitive RegExp. Max length 200 chars. Nested q
 
 ## Changelog
 
+### v1.23.0 — Detection hardening: metadata-first, active-updating, honest watchdog (2026-07-14)
+
+**Fixes: the class of bugs behind the 2026-07-13 stuck-reset incident, where a rate limit sat undetected for 8.5 hours while the watchdog alarmed every minute.**
+
+- **fix(watcher): metadata-first, field-scoped detection.** Rate-limit
+  detection now checks the structured `error`/`apiErrorStatus` fields on
+  assistant messages first, and only falls back to scanning message text in
+  the fields where a genuine rate-limit string can actually appear. Transcript
+  prose — test fixtures, `tool_result` file dumps quoting old rate-limit
+  text — can no longer be mistaken for a live rate limit.
+
+- **fix(status): active detections now update instead of being discarded.** A
+  genuine detection arriving while status.json already has an active entry
+  used to be silently dropped. It now replaces the active entry whenever the
+  new reset time differs meaningfully from the old one, so a real rate limit
+  is never masked by a stale or bogus one already on file — the exact failure
+  mode behind the 2026-07-13 incident.
+
+- **fix(watchdog): stop false hook-deregistered alarms during rate-limit
+  stalls.** A rate-limited session emits no Stop events by design, which is
+  exactly when the old watchdog warned loudest — every minute, for hours. The
+  warning is now suppressed while a detection is active, rate-limited to at
+  most once an hour otherwise, and reworded to name the benign explanation
+  instead of asserting the hook is broken.
+
 ### v1.22.1 — Retry busy sessions so no tab is missed (2026-07-04)
 
 **Fixes: a Claude tab that was busy when the daemon fired got skipped — "delivered to the first tabs but not the busy one".**
