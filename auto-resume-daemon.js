@@ -26,6 +26,9 @@ const { exec, execFile } = require('child_process');
 const { deliverResume } = require('./src/delivery/tiered-delivery');
 const { verifyResumeByTranscript } = require('./src/verification/transcript-verifier');
 const { RateLimitQueue } = require('./src/queue/rate-limit-queue');
+// Shared active-detection update rule — the same helper the process watcher's
+// writeStatus uses, so the poller and the watcher stay in lockstep.
+const { shouldReplaceActiveDetection } = require('./src/watcher/process-watcher');
 
 let hmacIntegrity = null;
 try {
@@ -1491,6 +1494,61 @@ function startSelfWatchdog() {
 }
 
 /**
+ * Atomic status write (.tmp + rename), matching the other status writers so a
+ * crash mid-write can never leave a truncated status.json behind.
+ *
+ * @param {object} statusData - the status object to persist
+ */
+function writeStatusAtomic(statusData) {
+  try { fs.mkdirSync(path.dirname(STATUS_FILE), { recursive: true }); } catch (_) {}
+  const tmpFile = STATUS_FILE + '.tmp';
+  fs.writeFileSync(tmpFile, JSON.stringify(statusData, null, 2), 'utf8');
+  fs.renameSync(tmpFile, STATUS_FILE);
+}
+
+/**
+ * Pure per-tick decision for the transcript poller — extracted from the
+ * setInterval body so the update rule is unit-testable without file IO or the
+ * 30s timer. Applies the staleness guard first, then the shared
+ * active-detection update rule (replace only when the reset drifts >60s).
+ *
+ * @param {object|null} currentStatus - parsed active status.json, or null
+ * @param {object|null} result - analyzeTranscript result
+ * @param {object} [opts]
+ * @param {number} [opts.staleThresholdMs] - staleness window (default 2h)
+ * @param {string} [opts.nowISO] - timestamp for last_detected (default now)
+ * @returns {{ write: boolean, reason: string, status: object|null }}
+ */
+function decideTranscriptPollWrite(currentStatus, result, opts = {}) {
+  const staleThresholdMs = opts.staleThresholdMs != null
+    ? opts.staleThresholdMs
+    : 2 * 60 * 60 * 1000;
+  const nowISO = opts.nowISO || new Date().toISOString();
+
+  if (!result || !result.detected) {
+    return { write: false, reason: 'no-detection', status: null };
+  }
+  if (isResetTimeStale(result.reset_time, staleThresholdMs)) {
+    return { write: false, reason: 'stale', status: null };
+  }
+
+  const active = !!(currentStatus && currentStatus.detected);
+  if (active && !shouldReplaceActiveDetection(currentStatus.reset_time, result.reset_time)) {
+    return { write: false, reason: 'active-within-threshold', status: null };
+  }
+
+  const status = {
+    detected: true,
+    reset_time: result.reset_time,
+    timezone: result.timezone,
+    last_detected: nowISO,
+    message: result.message,
+    detection_source: 'transcript_poll',
+  };
+  return { write: true, reason: active ? 'update-active' : 'new', status };
+}
+
+/**
  * Redundant transcript polling — scans recent transcripts for rate limit
  * patterns as a fallback when the Stop hook doesn't fire.
  */
@@ -1529,11 +1587,10 @@ function startTranscriptPolling() {
 
   transcriptPollInterval = setInterval(async () => {
     try {
-      // Skip if we already have an active detection
+      // An active detection no longer short-circuits the poll: we still scan,
+      // then apply the shared update rule so a genuine event with a materially
+      // different reset can overwrite a bogus one (see decideTranscriptPollWrite).
       const currentStatus = readStatus();
-      if (currentStatus && currentStatus.detected) {
-        return; // Already tracking a rate limit
-      }
 
       // Find the most recent transcript file
       const projectsDir = path.join(HOME_DIR, '.claude', 'projects');
@@ -1571,25 +1628,22 @@ function startTranscriptPolling() {
       if (Date.now() - latestMtime > 10 * 60 * 1000) return;
 
       const result = await analyzeTranscript(latestFile);
-      if (result && result.detected) {
-        // Guard: reject stale reset times to prevent re-detection of old rate limits
-        const staleThresholdMs = getConfigValue('daemon.staleThresholdHours', 2) * 60 * 60 * 1000;
-        if (isResetTimeStale(result.reset_time, staleThresholdMs)) {
-          log('debug', '[POLL] Ignoring stale rate limit (reset_time is more than 2h in the past)');
-          return;
-        }
-        log('warning', '[POLL] Rate limit detected via transcript polling (Stop hook may have missed it)');
-        // Write to status file so the normal countdown flow picks it up
-        const statusData = {
-          detected: true,
-          reset_time: result.reset_time,
-          timezone: result.timezone,
-          last_detected: new Date().toISOString(),
-          message: result.message,
-          detection_source: 'transcript_poll'
-        };
-        fs.writeFileSync(STATUS_FILE, JSON.stringify(statusData, null, 2), 'utf8');
+      const staleThresholdMs = getConfigValue('daemon.staleThresholdHours', 2) * 60 * 60 * 1000;
+      const decision = decideTranscriptPollWrite(currentStatus, result, { staleThresholdMs });
+
+      if (decision.reason === 'stale') {
+        log('debug', '[POLL] Ignoring stale rate limit (reset_time is more than 2h in the past)');
+        return;
       }
+      if (!decision.write) return;
+
+      if (decision.reason === 'update-active') {
+        log('warning', `[POLL] updating active detection: reset ${currentStatus.reset_time} → ${result.reset_time}`);
+      } else {
+        log('warning', '[POLL] Rate limit detected via transcript polling (Stop hook may have missed it)');
+      }
+      // Atomic write so the normal countdown flow picks it up.
+      writeStatusAtomic(decision.status);
     } catch (err) {
       log('debug', `[POLL] Transcript scan error: ${err.message}`);
     }
@@ -2702,4 +2756,4 @@ function setResumeInProgress(val) {
   _isResumeInProgress = !!val;
 }
 
-module.exports = { main, isResetTimeStale, shouldClearBeforeVerification, isResumeInProgress, setResumeInProgress };
+module.exports = { main, isResetTimeStale, shouldClearBeforeVerification, isResumeInProgress, setResumeInProgress, decideTranscriptPollWrite, writeStatusAtomic };

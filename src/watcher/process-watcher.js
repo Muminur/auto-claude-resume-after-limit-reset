@@ -70,6 +70,33 @@ function isRealRateLimit(text) {
   return RATE_LIMIT_PATTERNS.some(p => p.test(text));
 }
 
+// An active detection is overwritten only when the new reset time drifts
+// from the existing one by more than this — small clock/parse jitter is
+// treated as the same event and skipped.
+const ACTIVE_UPDATE_THRESHOLD_MS = 60000;
+
+/**
+ * Shared decision rule for both the watcher's writeStatus and the daemon's
+ * transcript poller: given an already-active detection, should a freshly
+ * detected rate-limit event overwrite it?
+ *
+ * Replace iff the reset times differ by more than 60s. A missing or invalid
+ * existing reset is treated as replaceable (a poisoned/garbage entry must not
+ * latch forever). A missing or invalid new reset is kept out defensively —
+ * there is nothing better to write.
+ *
+ * @param {string} existingResetISO - reset_time from the active status
+ * @param {string} newResetISO - reset_time from the fresh detection
+ * @returns {boolean} true to overwrite, false to skip
+ */
+function shouldReplaceActiveDetection(existingResetISO, newResetISO) {
+  const existing = existingResetISO ? new Date(existingResetISO).getTime() : NaN;
+  if (Number.isNaN(existing)) return true; // no valid existing reset — replace
+  const next = newResetISO ? new Date(newResetISO).getTime() : NaN;
+  if (Number.isNaN(next)) return false;    // no valid new reset — keep existing
+  return Math.abs(next - existing) > ACTIVE_UPDATE_THRESHOLD_MS;
+}
+
 /**
  * Classify a transcript entry as a rate-limit event.
  *
@@ -286,13 +313,18 @@ function writeStatus(rateLimitInfo, logFn) {
     fs.mkdirSync(STATUS_DIR, { recursive: true });
   } catch {}
 
-  // Don't overwrite if a countdown is already active
+  // An active detection is no longer latched forever: a genuine event with a
+  // materially different reset time (>60s) overwrites it, so a bogus reset can
+  // self-heal. Reset times within 60s are treated as the same event and skipped.
   if (fs.existsSync(STATUS_FILE)) {
     try {
       const existing = JSON.parse(fs.readFileSync(STATUS_FILE, 'utf8'));
       if (existing.detected) {
-        if (logFn) logFn('debug', 'Process watcher: status.json already exists with active detection — skipping');
-        return false;
+        if (!shouldReplaceActiveDetection(existing.reset_time, rateLimitInfo.reset_time)) {
+          if (logFn) logFn('debug', 'Process watcher: status.json already exists with active detection — skipping');
+          return false;
+        }
+        if (logFn) logFn('info', `Process watcher: updating active detection: reset ${existing.reset_time} → ${rateLimitInfo.reset_time}`);
       }
     } catch {}
   }
@@ -501,4 +533,4 @@ class ProcessWatcher {
   }
 }
 
-module.exports = { ProcessWatcher, scanFileTail, classifyEntry, isRealRateLimit, parseResetTime, writeStatus, isUserOriginatedEntry };
+module.exports = { ProcessWatcher, scanFileTail, classifyEntry, isRealRateLimit, parseResetTime, writeStatus, isUserOriginatedEntry, shouldReplaceActiveDetection };

@@ -20,6 +20,7 @@ const {
   writeStatus,
   ProcessWatcher,
   isUserOriginatedEntry,
+  shouldReplaceActiveDetection,
 } = require('../src/watcher/process-watcher');
 const hookModule = require('../hooks/rate-limit-hook');
 
@@ -461,9 +462,38 @@ describe('isUserOriginatedEntry', () => {
   });
 });
 
+describe('shouldReplaceActiveDetection', () => {
+  test('replaces when new reset is more than 60s later', () => {
+    expect(shouldReplaceActiveDetection('2026-01-01T00:00:00Z', '2026-01-01T00:01:01Z')).toBe(true);
+  });
+  test('replaces when new reset is more than 60s earlier', () => {
+    expect(shouldReplaceActiveDetection('2026-01-01T00:05:00Z', '2026-01-01T00:03:59Z')).toBe(true);
+  });
+  test('skips when new reset is within 60s (later)', () => {
+    expect(shouldReplaceActiveDetection('2026-01-01T00:00:00Z', '2026-01-01T00:00:59Z')).toBe(false);
+  });
+  test('skips when new reset is within 60s (earlier)', () => {
+    expect(shouldReplaceActiveDetection('2026-01-01T00:01:00Z', '2026-01-01T00:00:01Z')).toBe(false);
+  });
+  test('skips when new reset is identical', () => {
+    expect(shouldReplaceActiveDetection('2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')).toBe(false);
+  });
+  test('replaces when existing reset is missing', () => {
+    expect(shouldReplaceActiveDetection(undefined, '2026-01-01T00:00:00Z')).toBe(true);
+    expect(shouldReplaceActiveDetection(null, '2026-01-01T00:00:00Z')).toBe(true);
+  });
+  test('replaces when existing reset is invalid', () => {
+    expect(shouldReplaceActiveDetection('not-a-date', '2026-01-01T00:00:00Z')).toBe(true);
+  });
+  test('keeps existing when the new reset is invalid (defensive)', () => {
+    expect(shouldReplaceActiveDetection('2026-01-01T00:00:00Z', 'not-a-date')).toBe(false);
+  });
+});
+
 describe('writeStatus', () => {
   beforeEach(() => {
     cleanup(STATUS_FILE);
+    cleanup(STATUS_FILE + '.tmp');
   });
 
   test('writes status.json with detected_by and detected_via', () => {
@@ -483,10 +513,105 @@ describe('writeStatus', () => {
     expect(fs.existsSync(STATUS_FILE + '.tmp')).toBe(false);
   });
 
-  test('does not overwrite active detection', () => {
+  test('does not overwrite active detection when new reset is within 60s', () => {
     writeStatus({ message: 'test', reset_time: '2026-01-01T00:00:00Z', timezone: 'UTC' }, null);
-    const ok = writeStatus({ message: 'test2', reset_time: '2026-01-02T00:00:00Z', timezone: 'UTC' }, null);
+    const ok = writeStatus({ message: 'test2', reset_time: '2026-01-01T00:00:30Z', timezone: 'UTC' }, null);
     expect(ok).toBe(false);
+    // Original entry is untouched.
+    const status = JSON.parse(fs.readFileSync(STATUS_FILE, 'utf8'));
+    expect(status.reset_time).toBe('2026-01-01T00:00:00Z');
+    expect(status.message).toBe('test');
+  });
+
+  test('logs the existing skip line byte-for-byte when skipping', () => {
+    writeStatus({ message: 'test', reset_time: '2026-01-01T00:00:00Z', timezone: 'UTC' }, null);
+    const logs = [];
+    const ok = writeStatus(
+      { message: 'test2', reset_time: '2026-01-01T00:00:30Z', timezone: 'UTC' },
+      (level, msg) => logs.push([level, msg]),
+    );
+    expect(ok).toBe(false);
+    expect(logs).toContainEqual(['debug', 'Process watcher: status.json already exists with active detection — skipping']);
+  });
+
+  test('overwrites active detection when new reset is more than 60s later', () => {
+    writeStatus({ message: 'old', reset_time: '2026-01-01T00:00:00Z', timezone: 'UTC' }, null);
+    const logs = [];
+    const ok = writeStatus(
+      { message: 'new', reset_time: '2026-01-01T02:00:00Z', timezone: 'UTC', detected_via: 'metadata' },
+      (level, msg) => logs.push(msg),
+    );
+    expect(ok).toBe(true);
+    const status = JSON.parse(fs.readFileSync(STATUS_FILE, 'utf8'));
+    expect(status.reset_time).toBe('2026-01-01T02:00:00Z');
+    expect(logs.some(m => m.includes('updating active detection: reset 2026-01-01T00:00:00Z → 2026-01-01T02:00:00Z'))).toBe(true);
+  });
+
+  test('overwrites active detection when new reset is more than 60s earlier', () => {
+    writeStatus({ message: 'old', reset_time: '2026-01-01T05:00:00Z', timezone: 'UTC' }, null);
+    const ok = writeStatus({ message: 'new', reset_time: '2026-01-01T01:00:00Z', timezone: 'UTC' }, null);
+    expect(ok).toBe(true);
+    const status = JSON.parse(fs.readFileSync(STATUS_FILE, 'utf8'));
+    expect(status.reset_time).toBe('2026-01-01T01:00:00Z');
+  });
+
+  test('replaces an active detection whose existing reset is missing/invalid', () => {
+    // Manually seed a poisoned active detection with no valid reset_time.
+    fs.mkdirSync(path.dirname(STATUS_FILE), { recursive: true });
+    fs.writeFileSync(STATUS_FILE, JSON.stringify({ detected: true, reset_time: 'not-a-date' }), 'utf8');
+    const ok = writeStatus({ message: 'new', reset_time: '2026-01-01T01:00:00Z', timezone: 'UTC' }, null);
+    expect(ok).toBe(true);
+    const status = JSON.parse(fs.readFileSync(STATUS_FILE, 'utf8'));
+    expect(status.reset_time).toBe('2026-01-01T01:00:00Z');
+  });
+
+  test('overwritten status carries fresh last_detected, message, detected_by and detected_via', () => {
+    writeStatus({ message: 'old message', reset_time: '2026-01-01T00:00:00Z', timezone: 'UTC', detected_via: 'prose' }, null);
+    const before = JSON.parse(fs.readFileSync(STATUS_FILE, 'utf8'));
+    const ok = writeStatus(
+      { message: 'fresh message', reset_time: '2026-01-01T03:00:00Z', timezone: 'Asia/Dhaka', detected_via: 'metadata' },
+      null,
+    );
+    expect(ok).toBe(true);
+    const after = JSON.parse(fs.readFileSync(STATUS_FILE, 'utf8'));
+    expect(after.message).toBe('fresh message');
+    expect(after.detected_by).toBe('process_watcher');
+    expect(after.detected_via).toBe('metadata');
+    expect(after.timezone).toBe('Asia/Dhaka');
+    expect(new Date(after.last_detected).getTime()).toBeGreaterThanOrEqual(new Date(before.last_detected).getTime());
+    // Atomic write leaves no .tmp behind.
+    expect(fs.existsSync(STATUS_FILE + '.tmp')).toBe(false);
+  });
+
+  test('incident regression: a genuine metadata event REPLACES an active false detection hours away', () => {
+    // Poisoned state from the 2026-07-13 incident: a false detection whose
+    // reset is the next-day 4:20pm (Asia/Dhaka) that latched status.json.
+    const poisonedReset = parseResetTime('resets 4:20pm (Asia/Dhaka)').reset_time;
+    fs.mkdirSync(path.dirname(STATUS_FILE), { recursive: true });
+    fs.writeFileSync(STATUS_FILE, JSON.stringify({
+      detected: true,
+      reset_time: poisonedReset,
+      timezone: 'Asia/Dhaka',
+      message: "...file dump containing: You've hit your session limit · resets 4:20pm (Asia/Dhaka) ...",
+      detected_by: 'process_watcher',
+      last_detected: '2026-07-13T16:00:00.000Z',
+    }, null, 2), 'utf8');
+
+    // The genuine 11:08pm limit event, detected from the real fixture shape.
+    const f = tmpFile(JSON.stringify(GENUINE_METADATA_ENTRY) + '\n');
+    const genuine = scanFileTail(f);
+    cleanup(f);
+    expect(genuine).not.toBeNull();
+    expect(genuine.detected_via).toBe('metadata');
+
+    const ok = writeStatus(genuine, null);
+    expect(ok).toBe(true);
+    const status = JSON.parse(fs.readFileSync(STATUS_FILE, 'utf8'));
+    // Now reflects the genuine 1am (Asia/Dhaka) = 19:00 UTC reset, not 4:20pm.
+    expect(status.reset_time).toBe(genuine.reset_time);
+    expect(new Date(status.reset_time).getUTCHours()).toBe(19);
+    expect(status.detected_via).toBe('metadata');
+    expect(status.message).toBe("You've hit your session limit · resets 1am (Asia/Dhaka)");
   });
 });
 
