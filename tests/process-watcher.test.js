@@ -253,6 +253,54 @@ describe('classifyEntry', () => {
     expect(classifyEntry(null)).toBeNull();
     expect(classifyEntry('string')).toBeNull();
   });
+
+  test('role-less assistant limit entry (hook-test attested shape) is detected via prose', () => {
+    // Shape attested in tests/rate-limit-hook.test.js:167-177 — no error,
+    // no apiErrorStatus, no message.role. The watcher is the documented
+    // safety net for limit events the Stop hook misses.
+    const entry = {
+      type: 'assistant',
+      isApiErrorMessage: true,
+      message: {
+        content: [{ type: 'text', text: "You've hit your usage limit · resets 9pm (Europe/London)" }],
+      },
+    };
+    const result = classifyEntry(entry);
+    expect(result).not.toBeNull();
+    expect(result.via).toBe('prose');
+    expect(result.message).toBe("You've hit your usage limit · resets 9pm (Europe/London)");
+  });
+
+  test('assistant plain-string message.content is a prose candidate', () => {
+    const entry = {
+      type: 'assistant',
+      message: { content: "You've hit your limit · resets 9pm (Europe/London)" },
+    };
+    const result = classifyEntry(entry);
+    expect(result).not.toBeNull();
+    expect(result.via).toBe('prose');
+  });
+
+  test('non-user entry with top-level string message is detected', () => {
+    const entry = { type: 'progress', message: "You're out of extra usage · resets 11pm (Asia/Dhaka)" };
+    const result = classifyEntry(entry);
+    expect(result).not.toBeNull();
+    expect(result.via).toBe('prose');
+  });
+
+  test('non-user entry data field is a prose candidate (string or object)', () => {
+    const asString = classifyEntry({ type: 'progress', data: 'Rate limit exceeded — try again in 30 minutes' });
+    expect(asString).not.toBeNull();
+    expect(asString.via).toBe('prose');
+    const asObject = classifyEntry({ type: 'progress', data: { error: 'Rate limit exceeded' } });
+    expect(asObject).not.toBeNull();
+    expect(asObject.via).toBe('prose');
+  });
+
+  test('user-typed entries never contribute top-level message/data prose', () => {
+    expect(classifyEntry({ type: 'user', message: "You've hit your limit · resets 9pm (UTC)" })).toBeNull();
+    expect(classifyEntry({ type: 'user', data: 'Rate limit exceeded' })).toBeNull();
+  });
 });
 
 describe('scanFileTail', () => {
@@ -367,6 +415,15 @@ describe('scanFileTail', () => {
     const r = scanFileTail(f);
     expect(r).not.toBeNull();
     expect(r.detected_via).toBe('prose');
+    cleanup(f);
+  });
+
+  test('role-less assistant limit entry is detected in a file scan via prose', () => {
+    const f = tmpFile('{"type":"assistant","isApiErrorMessage":true,"message":{"content":[{"type":"text","text":"You\'ve hit your usage limit · resets 9pm (Europe/London)"}]}}\n');
+    const r = scanFileTail(f);
+    expect(r).not.toBeNull();
+    expect(r.detected_via).toBe('prose');
+    expect(r.timezone).toBe('Europe/London');
     cleanup(f);
   });
 

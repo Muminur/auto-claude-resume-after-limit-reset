@@ -130,8 +130,18 @@ function classifyEntry(entry) {
     typeof entry.error_data === 'object' && entry.error_data !== null
       ? JSON.stringify(entry.error_data) : null,
   ];
+  // Top-level message/data on non-user entries: the watcher is the safety
+  // net for limit shapes the Stop hook misses (e.g. "out of extra usage"
+  // events without API error metadata). User-typed entries stay excluded.
+  if (entry.type !== 'user') {
+    if (typeof entry.message === 'string') candidates.push(entry.message);
+    if (typeof entry.data === 'string') candidates.push(entry.data);
+    else if (typeof entry.data === 'object' && entry.data !== null) {
+      candidates.push(JSON.stringify(entry.data));
+    }
+  }
   if (entry.type === 'system' || entry.type === 'error') {
-    candidates.push(entry.content, entry.text, entry.message);
+    candidates.push(entry.content, entry.text);
   }
   if (entry.message && typeof entry.message === 'object') {
     const { role, content } = entry.message;
@@ -144,9 +154,14 @@ function classifyEntry(entry) {
         }
       }
     }
-    if (role === 'assistant' && Array.isArray(content)) {
-      for (const part of content) {
-        if (part && typeof part.text === 'string') candidates.push(part.text);
+    // Keyed on entry.type, not only message.role — real limit entries can
+    // omit the role (attested shape in tests/rate-limit-hook.test.js).
+    if (entry.type === 'assistant' || role === 'assistant') {
+      if (typeof content === 'string') candidates.push(content);
+      if (Array.isArray(content)) {
+        for (const part of content) {
+          if (part && typeof part.text === 'string') candidates.push(part.text);
+        }
       }
     }
   }
