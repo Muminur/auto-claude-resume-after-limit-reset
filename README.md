@@ -632,6 +632,19 @@ Patterns are compiled as case-insensitive RegExp. Max length 200 chars. Nested q
 
 ## Changelog
 
+### v1.23.1 — Stable hook copy is content-refreshed on update, not just re-pointed (2026-07-14)
+
+**Fixes: the Stop hook's stable copy at `~/.claude/hooks/rate-limit-hook.js` could run months-stale detection code forever.**
+
+- **fix(ensure-daemon):** the SessionStart bootstrap kept the settings.json
+  pointer at the stable copy healthy but never refreshed the copy itself —
+  observed live as an April-dated copy still handling every Stop event in
+  July, after a 1.23.0 update. When the ensure flow validates that pointer,
+  it now byte-compares the copy against the active plugin version's
+  `hooks/rate-limit-hook.js` and atomically rewrites it when they differ
+  (missing copy → installed; identical → untouched; missing plugin source →
+  skipped with a warning).
+
 ### v1.23.0 — Detection hardening: metadata-first, active-updating, honest watchdog (2026-07-14)
 
 **Fixes: the class of bugs behind the 2026-07-13 stuck-reset incident, where a rate limit sat undetected for 8.5 hours while the watchdog alarmed every minute.**
