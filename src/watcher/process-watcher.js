@@ -51,10 +51,18 @@ const FALSE_POSITIVE_PATTERNS = [
   /process.watcher/i,
 ];
 
-const TIME_PATTERNS = {
-  resetTime: /resets\s+(\d+)(?::(\d+))?(am|pm)\s*\(([^)]+)\)/i,
-  tryAgainIn: /try again in\s+(\d+)\s*(minutes?|hours?|seconds?)/i,
-};
+// Shared with the Stop hook: its parseResetTime applies the named IANA
+// timezone offset so reset times are UTC-correct regardless of local TZ.
+const { parseResetTime } = require('../../hooks/rate-limit-hook.js');
+
+// Server-side 429s ("not your usage limit") are transient API throttles,
+// not usage limits — there is no reset to wait for.
+const SERVER_SIDE_LIMIT_PATTERN = /not your usage limit/i;
+
+// API error shape that may appear inside tool_result content. The only
+// pattern allowed to match tool_result strings — prose patterns never run
+// on them, so file dumps containing rate-limit fixture text stay inert.
+const RATE_LIMIT_ERROR_SHAPE = /"type"\s*:\s*"rate_limit_error"/;
 
 function isRealRateLimit(text) {
   if (!text || typeof text !== 'string') return false;
@@ -62,36 +70,92 @@ function isRealRateLimit(text) {
   return RATE_LIMIT_PATTERNS.some(p => p.test(text));
 }
 
-function parseResetTime(message) {
-  const resetMatch = message.match(TIME_PATTERNS.resetTime);
-  if (resetMatch) {
-    const [, hour, minute, ampm, timezone] = resetMatch;
-    const now = new Date();
-    let resetHour = parseInt(hour, 10);
-    const resetMinute = minute ? parseInt(minute, 10) : 0;
-    if (ampm.toLowerCase() === 'pm' && resetHour !== 12) resetHour += 12;
-    else if (ampm.toLowerCase() === 'am' && resetHour === 12) resetHour = 0;
-    const resetDate = new Date(now);
-    resetDate.setHours(resetHour, resetMinute, 0, 0);
-    if (resetDate <= now) resetDate.setDate(resetDate.getDate() + 1);
-    return { reset_time: resetDate.toISOString(), timezone: timezone.trim() };
+/**
+ * Classify a transcript entry as a rate-limit event.
+ *
+ * Metadata gate first (highest confidence): the CLI marks genuine limit
+ * events with `type:"assistant"`, `error:"rate_limit"`, `isApiErrorMessage`
+ * and `apiErrorStatus:429`. Prose cannot fake these fields, so the
+ * FALSE_POSITIVE blocklist does not apply on this path.
+ *
+ * The prose path is field-scoped: only known message/error fields are
+ * pattern-matched — never the stringified whole entry, so transcript bytes
+ * like paths or tool_result file dumps can no longer trigger detection.
+ *
+ * @param {object} entry - Parsed JSONL transcript entry
+ * @returns {{message: string, via: 'metadata'|'prose'} | null}
+ */
+function classifyEntry(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+
+  // 1. Metadata gate
+  if (entry.type === 'assistant' && entry.error === 'rate_limit' &&
+      entry.isApiErrorMessage && entry.apiErrorStatus === 429) {
+    let text = '';
+    const content = entry.message && entry.message.content;
+    if (Array.isArray(content) && content[0] && typeof content[0].text === 'string') {
+      text = content[0].text;
+    }
+    if (SERVER_SIDE_LIMIT_PATTERN.test(text)) return null;
+    return { message: text.substring(0, 500), via: 'metadata' };
   }
 
-  const tryAgainMatch = message.match(TIME_PATTERNS.tryAgainIn);
-  if (tryAgainMatch) {
-    const [, amount, unit] = tryAgainMatch;
-    const resetDate = new Date();
-    const n = parseInt(amount, 10);
-    if (unit.toLowerCase().startsWith('hour')) resetDate.setHours(resetDate.getHours() + n);
-    else if (unit.toLowerCase().startsWith('minute')) resetDate.setMinutes(resetDate.getMinutes() + n);
-    else if (unit.toLowerCase().startsWith('second')) resetDate.setSeconds(resetDate.getSeconds() + n);
-    return { reset_time: resetDate.toISOString(), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC' };
+  // 2. Kept pure-tool_result user entries (isUserOriginatedEntry skips the
+  // rest): only the API error shape may match their tool_result content.
+  if (entry.type === 'user' && entry.message && entry.message.role === 'user' &&
+      Array.isArray(entry.message.content)) {
+    for (const part of entry.message.content) {
+      if (!part || part.type !== 'tool_result') continue;
+      const texts = [];
+      if (typeof part.content === 'string') texts.push(part.content);
+      if (Array.isArray(part.content)) {
+        for (const c of part.content) {
+          if (typeof c === 'string') texts.push(c);
+          else if (c && typeof c.text === 'string') texts.push(c.text);
+        }
+      }
+      for (const t of texts) {
+        if (RATE_LIMIT_ERROR_SHAPE.test(t)) {
+          return { message: t.substring(0, 500), via: 'prose' };
+        }
+      }
+    }
+    return null;
   }
 
-  // Default: 1 hour from now
-  const defaultReset = new Date();
-  defaultReset.setHours(defaultReset.getHours() + 1);
-  return { reset_time: defaultReset.toISOString(), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC' };
+  // 3. Prose path: field-scoped candidates, same fields the Stop hook scans.
+  const candidates = [
+    entry.error,
+    entry.errorMessage,
+    typeof entry.error_data === 'object' && entry.error_data !== null
+      ? JSON.stringify(entry.error_data) : null,
+  ];
+  if (entry.type === 'system' || entry.type === 'error') {
+    candidates.push(entry.content, entry.text, entry.message);
+  }
+  if (entry.message && typeof entry.message === 'object') {
+    const { role, content } = entry.message;
+    if (role === 'system') {
+      if (typeof content === 'string') candidates.push(content);
+      if (Array.isArray(content)) {
+        for (const part of content) {
+          if (typeof part === 'string') candidates.push(part);
+          else if (part && typeof part.text === 'string') candidates.push(part.text);
+        }
+      }
+    }
+    if (role === 'assistant' && Array.isArray(content)) {
+      for (const part of content) {
+        if (part && typeof part.text === 'string') candidates.push(part.text);
+      }
+    }
+  }
+
+  for (const c of candidates) {
+    if (typeof c !== 'string') continue;
+    if (isRealRateLimit(c)) return { message: c.substring(0, 500), via: 'prose' };
+  }
+  return null;
 }
 
 // Entry shapes that record user-typed text or our own hook output.
@@ -131,7 +195,7 @@ function isUserOriginatedEntry(entry) {
  * @param {string} filePath - Path to the JSONL file
  * @param {number} tailBytes - Number of bytes to read from the end (default 16KB)
  * @param {number|null} startOffset - Byte offset to start reading from
- * @returns {{ message: string, resetTime: object } | null}
+ * @returns {{ message: string, detected_via: string, reset_time: string, timezone: string } | null}
  */
 function scanFileTail(filePath, tailBytes = 16384, startOffset = null) {
   let content;
@@ -185,32 +249,13 @@ function scanFileTail(filePath, tailBytes = 16384, startOffset = null) {
 
     if (isUserOriginatedEntry(entry)) continue;
 
-    // Check all string fields at any depth by stringifying
-    const entryStr = JSON.stringify(entry);
-    if (isRealRateLimit(entryStr)) {
-      // Extract cleaner message from known fields
-      const candidates = [
-        entry.error,
-        entry.errorMessage,
-        typeof entry.message === 'string' ? entry.message : null,
-        typeof entry.data === 'string' ? entry.data : null,
-        entry.content,
-        entry.text,
-      ].filter(Boolean);
-
-      for (const c of candidates) {
-        if (isRealRateLimit(String(c))) {
-          return {
-            message: String(c).substring(0, 500),
-            ...parseResetTime(String(c)),
-          };
-        }
-      }
-
-      // Fall back to the stringified entry
+    // Metadata-first, field-scoped classification — never the whole entry.
+    const classified = classifyEntry(entry);
+    if (classified) {
       return {
-        message: entryStr.substring(0, 500),
-        ...parseResetTime(entryStr),
+        message: classified.message,
+        detected_via: classified.via,
+        ...parseResetTime(classified.message),
       };
     }
   }
@@ -246,6 +291,7 @@ function writeStatus(rateLimitInfo, logFn) {
     message: rateLimitInfo.message,
     detected_by: 'process_watcher',
   };
+  if (rateLimitInfo.detected_via) status.detected_via = rateLimitInfo.detected_via;
 
   // Atomic write: tmp file + rename
   const tmpFile = STATUS_FILE + '.tmp';
@@ -440,4 +486,4 @@ class ProcessWatcher {
   }
 }
 
-module.exports = { ProcessWatcher, scanFileTail, isRealRateLimit, parseResetTime, writeStatus, isUserOriginatedEntry };
+module.exports = { ProcessWatcher, scanFileTail, classifyEntry, isRealRateLimit, parseResetTime, writeStatus, isUserOriginatedEntry };

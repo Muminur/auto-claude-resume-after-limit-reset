@@ -1,25 +1,65 @@
 /**
  * Tests for the process watcher module.
- * Run: node tests/process-watcher.test.js
+ * Run: npx jest tests/process-watcher.test.js
  */
 
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { scanFileTail, isRealRateLimit, parseResetTime, writeStatus, ProcessWatcher, isUserOriginatedEntry } = require('../src/watcher/process-watcher');
 
-let passed = 0;
-let failed = 0;
+// Redirect the home dir to a temp dir BEFORE requiring the module so
+// writeStatus never touches the live ~/.claude/auto-resume state.
+const TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'pw-test-home-'));
+os.homedir = jest.fn().mockReturnValue(TEST_HOME);
 
-function assert(condition, testName) {
-  if (condition) {
-    console.log(`  \u2713 ${testName}`);
-    passed++;
-  } else {
-    console.log(`  \u2717 FAIL: ${testName}`);
-    failed++;
-  }
-}
+const {
+  scanFileTail,
+  classifyEntry,
+  isRealRateLimit,
+  parseResetTime,
+  writeStatus,
+  ProcessWatcher,
+  isUserOriginatedEntry,
+} = require('../src/watcher/process-watcher');
+const hookModule = require('../hooks/rate-limit-hook');
+
+const STATUS_FILE = path.join(TEST_HOME, '.claude', 'auto-resume', 'status.json');
+
+// --- Real-data fixtures (binding, 2026-07-13 shapes) ---
+
+// Genuine limit event as written by the CLI.
+const GENUINE_METADATA_ENTRY = {
+  type: 'assistant',
+  error: 'rate_limit',
+  isApiErrorMessage: true,
+  apiErrorStatus: 429,
+  timestamp: '2026-07-13T17:08:46.000Z',
+  sessionId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+  uuid: 'ffffffff-1111-2222-3333-444444444444',
+  cwd: 'L:\\SomeProject',
+  message: {
+    role: 'assistant',
+    model: 'synthetic',
+    content: [{ type: 'text', text: "You've hit your session limit · resets 1am (Asia/Dhaka)" }],
+  },
+};
+
+// Incident false positive: a tool_result dumping a test file whose fixture
+// text contains rate-limit prose. Must never be detected.
+const INCIDENT_TOOL_RESULT_ENTRY = {
+  type: 'user',
+  message: {
+    role: 'user',
+    content: [{
+      type: 'tool_result',
+      tool_use_id: 'x',
+      content: "...file dump containing: You've hit your session limit · resets 4:20pm (Asia/Dhaka) ...",
+    }],
+  },
+};
+
+// Server-side 429 — not a usage limit, nothing to resume from.
+const SERVER_SIDE_429_TEXT = 'API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited';
 
 function tmpFile(content) {
   const p = path.join(os.tmpdir(), `pw-test-${Date.now()}-${Math.random().toString(36).slice(2)}.jsonl`);
@@ -31,149 +71,374 @@ function cleanup(filePath) {
   try { fs.unlinkSync(filePath); } catch {}
 }
 
-// Clean up any status.json before tests
-const STATUS_FILE = path.join(os.homedir(), '.claude', 'auto-resume', 'status.json');
-try { fs.unlinkSync(STATUS_FILE); } catch {}
+afterAll(() => {
+  try { fs.rmSync(TEST_HOME, { recursive: true, force: true }); } catch {}
+});
 
-console.log('\n=== isRealRateLimit ===');
-assert(isRealRateLimit("You're out of extra usage \u00b7 resets 11pm (Asia/Dhaka)") === true, 'detects extra usage message');
-assert(isRealRateLimit("You've hit your limit") === true, 'detects hit limit');
-assert(isRealRateLimit("You've hit your org's monthly usage limit") === true, 'detects org monthly usage limit');
-assert(isRealRateLimit("You’ve hit your org’s monthly usage limit") === true, 'detects org monthly limit with curly quotes');
-assert(isRealRateLimit("Rate limit exceeded") === true, 'detects rate limit exceeded');
-assert(isRealRateLimit("try again in 30 minutes") === true, 'detects try again');
-assert(isRealRateLimit("too many requests") === true, 'detects too many requests');
-assert(isRealRateLimit("Hello world") === false, 'ignores normal text');
-assert(isRealRateLimit("fix auto resume plugin") === false, 'ignores false positive about fixing');
-assert(isRealRateLimit("RATE_LIMIT_PATTERNS") === false, 'ignores code references');
-assert(isRealRateLimit("") === false, 'handles empty string');
-assert(isRealRateLimit(null) === false, 'handles null');
+describe('isRealRateLimit', () => {
+  test('detects extra usage message', () => {
+    expect(isRealRateLimit("You're out of extra usage · resets 11pm (Asia/Dhaka)")).toBe(true);
+  });
+  test('detects hit limit', () => {
+    expect(isRealRateLimit("You've hit your limit")).toBe(true);
+  });
+  test('detects org monthly usage limit', () => {
+    expect(isRealRateLimit("You've hit your org's monthly usage limit")).toBe(true);
+  });
+  test('detects org monthly limit with curly quotes', () => {
+    expect(isRealRateLimit('You’ve hit your org’s monthly usage limit')).toBe(true);
+  });
+  test('detects rate limit exceeded', () => {
+    expect(isRealRateLimit('Rate limit exceeded')).toBe(true);
+  });
+  test('detects try again', () => {
+    expect(isRealRateLimit('try again in 30 minutes')).toBe(true);
+  });
+  test('detects too many requests', () => {
+    expect(isRealRateLimit('too many requests')).toBe(true);
+  });
+  test('ignores normal text', () => {
+    expect(isRealRateLimit('Hello world')).toBe(false);
+  });
+  test('ignores false positive about fixing', () => {
+    expect(isRealRateLimit('fix auto resume plugin')).toBe(false);
+  });
+  test('ignores code references', () => {
+    expect(isRealRateLimit('RATE_LIMIT_PATTERNS')).toBe(false);
+  });
+  test('handles empty string', () => {
+    expect(isRealRateLimit('')).toBe(false);
+  });
+  test('handles null', () => {
+    expect(isRealRateLimit(null)).toBe(false);
+  });
+});
 
-console.log('\n=== parseResetTime ===');
-const rt1 = parseResetTime("resets 11pm (Asia/Dhaka)");
-assert(rt1.timezone === 'Asia/Dhaka', 'extracts timezone from reset message');
-assert(rt1.reset_time.includes('T'), 'returns ISO timestamp');
+describe('parseResetTime (shared with rate-limit-hook)', () => {
+  test('is the hook\'s TZ-corrected implementation, not a local copy', () => {
+    expect(parseResetTime).toBe(hookModule.parseResetTime);
+  });
 
-const rt2 = parseResetTime("try again in 30 minutes");
-assert(rt2.reset_time.includes('T'), 'parses try-again-in format');
+  test('extracts timezone from reset message', () => {
+    const rt = parseResetTime('resets 11pm (Asia/Dhaka)');
+    expect(rt.timezone).toBe('Asia/Dhaka');
+    expect(rt.reset_time).toContain('T');
+  });
 
-const rt3 = parseResetTime("some message without time");
-assert(rt3.reset_time.includes('T'), 'defaults to 1 hour from now');
+  test('parses try-again-in format', () => {
+    const rt = parseResetTime('try again in 30 minutes');
+    expect(rt.reset_time).toContain('T');
+  });
 
-console.log('\n=== scanFileTail ===');
+  test('defaults to 1 hour from now', () => {
+    const rt = parseResetTime('some message without time');
+    expect(rt.reset_time).toContain('T');
+  });
 
-// Test: detects rate limit in JSONL entry
-const f1 = tmpFile('{"type":"user","message":"hello"}\n{"type":"system","message":"You\'re out of extra usage \u00b7 resets 11pm (Asia/Dhaka)"}\n');
-const r1 = scanFileTail(f1);
-assert(r1 !== null, 'detects rate limit in JSONL');
-assert(r1.timezone === 'Asia/Dhaka', 'extracts timezone from JSONL');
-cleanup(f1);
+  test('TZ-corrects 4:20pm (Asia/Dhaka) to 10:20 UTC regardless of local timezone', () => {
+    const rt = parseResetTime('resets 4:20pm (Asia/Dhaka)');
+    const d = new Date(rt.reset_time);
+    // Asia/Dhaka is UTC+6 (no DST): 4:20pm Dhaka === 10:20 UTC.
+    expect(d.getUTCHours()).toBe(10);
+    expect(d.getUTCMinutes()).toBe(20);
+    expect(rt.timezone).toBe('Asia/Dhaka');
+  });
+});
 
-// Test: ignores normal JSONL
-const f2 = tmpFile('{"type":"user","message":"hello"}\n{"type":"assistant","message":"Hi there!"}\n');
-const r2 = scanFileTail(f2);
-assert(r2 === null, 'returns null for normal JSONL');
-cleanup(f2);
+describe('classifyEntry', () => {
+  test('metadata gate: genuine 2026-07-13 event is detected via metadata', () => {
+    const result = classifyEntry(GENUINE_METADATA_ENTRY);
+    expect(result).not.toBeNull();
+    expect(result.via).toBe('metadata');
+    expect(result.message).toBe("You've hit your session limit · resets 1am (Asia/Dhaka)");
+  });
 
-// Test: detects rate limit in nested message content
-const f3 = tmpFile('{"type":"system","message":{"role":"system","content":[{"type":"text","text":"You\'re out of extra usage \u00b7 resets 3am (Asia/Dhaka)"}]}}\n');
-const r3 = scanFileTail(f3);
-assert(r3 !== null, 'detects nested rate limit');
-cleanup(f3);
+  test('metadata gate: server-side 429 (not your usage limit) returns null', () => {
+    const entry = {
+      ...GENUINE_METADATA_ENTRY,
+      message: { role: 'assistant', content: [{ type: 'text', text: SERVER_SIDE_429_TEXT }] },
+    };
+    expect(classifyEntry(entry)).toBeNull();
+  });
 
-// Test: handles empty file
-const f4 = tmpFile('');
-const r4 = scanFileTail(f4);
-assert(r4 === null, 'handles empty file');
-cleanup(f4);
+  test('metadata gate: FALSE_POSITIVE_PATTERNS blocklist does not apply', () => {
+    // Text mentioning the rate limit hook trips the prose blocklist, but
+    // metadata cannot be faked by prose — the event must still be detected.
+    const entry = {
+      ...GENUINE_METADATA_ENTRY,
+      message: {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'rate limit hook mention · resets 2am (Asia/Dhaka)' }],
+      },
+    };
+    const result = classifyEntry(entry);
+    expect(result).not.toBeNull();
+    expect(result.via).toBe('metadata');
+  });
 
-// Test: handles non-existent file
-const r5 = scanFileTail('/nonexistent/file.jsonl');
-assert(r5 === null, 'handles non-existent file');
+  test('metadata gate: missing message content yields empty message, still metadata', () => {
+    const entry = { type: 'assistant', error: 'rate_limit', isApiErrorMessage: true, apiErrorStatus: 429 };
+    const result = classifyEntry(entry);
+    expect(result).not.toBeNull();
+    expect(result.via).toBe('metadata');
+    expect(result.message).toBe('');
+  });
 
-// Test: detects rate limit in large file (only reads tail)
-let bigContent = '';
-for (let i = 0; i < 1000; i++) {
-  bigContent += `{"type":"assistant","message":"Response ${i}"}\n`;
-}
-bigContent += '{"type":"system","message":"You\'re out of extra usage \u00b7 resets 5am (Asia/Dhaka)"}\n';
-const f6 = tmpFile(bigContent);
-const r6 = scanFileTail(f6);
-assert(r6 !== null, 'detects rate limit at end of large file');
-cleanup(f6);
+  test('incomplete metadata (wrong status) does not pass the gate', () => {
+    const entry = { ...GENUINE_METADATA_ENTRY, apiErrorStatus: 500, error: 'server_error' };
+    // Falls through to the prose path; assistant text still matches prose patterns.
+    const result = classifyEntry(entry);
+    expect(result === null || result.via === 'prose').toBe(true);
+  });
 
-// Test: ignores false positive (conversation about rate limits)
-const f7 = tmpFile('{"type":"assistant","message":"I will fix the rate limit hook detection issue"}\n');
-const r7 = scanFileTail(f7);
-assert(r7 === null, 'ignores false positive conversation');
-cleanup(f7);
+  test('incident regression: tool_result file dump with fixture prose returns null', () => {
+    expect(classifyEntry(INCIDENT_TOOL_RESULT_ENTRY)).toBeNull();
+  });
 
-// Test: ignores user-typed prompt that pastes/quotes rate-limit text
-const f8 = tmpFile('{"type":"last-prompt","lastPrompt":"auto resume did not work. ⎿  You\'ve hit your limit · resets 10:29am (UTC)","sessionId":"abc"}\n');
-const r8 = scanFileTail(f8);
-assert(r8 === null, 'ignores user-typed last-prompt that quotes rate-limit text');
-cleanup(f8);
+  test('tool_result carrying real rate_limit_error JSON is detected', () => {
+    const entry = {
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [{
+          type: 'tool_result',
+          tool_use_id: 'x',
+          content: '{"type":"rate_limit_error","message":"too many requests"}',
+        }],
+      },
+    };
+    const result = classifyEntry(entry);
+    expect(result).not.toBeNull();
+    expect(result.via).toBe('prose');
+  });
 
-// Test: ignores user-role message containing rate-limit text in plain content
-const f9 = tmpFile('{"type":"user","message":{"role":"user","content":[{"type":"text","text":"You\'ve hit your limit, can you fix?"}]}}\n');
-const r9 = scanFileTail(f9);
-assert(r9 === null, 'ignores user message with plain text mentioning rate limit');
-cleanup(f9);
+  test('non-candidate field (cwd path) matching prose patterns returns null', () => {
+    // Pins the removal of whole-entry JSON.stringify matching.
+    const entry = {
+      type: 'assistant',
+      cwd: '/home/user/projects/usage limit resets 4pm (Asia/Dhaka) demo',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Working on it.' }] },
+    };
+    expect(classifyEntry(entry)).toBeNull();
+  });
 
-// Test: ignores our own hook_system_message attachment
-const f10 = tmpFile('{"type":"attachment","attachment":{"type":"hook_system_message","hookName":"Stop","content":"⚠️  Rate limit detected! Auto-resume will retry at 1:59 PM (UTC)"}}\n');
-const r10 = scanFileTail(f10);
-assert(r10 === null, 'ignores hook_system_message attachment from auto-resume');
-cleanup(f10);
+  test('system-typed entry with rate-limit text is detected via prose', () => {
+    const entry = { type: 'system', message: "You're out of extra usage · resets 11pm (Asia/Dhaka)" };
+    const result = classifyEntry(entry);
+    expect(result).not.toBeNull();
+    expect(result.via).toBe('prose');
+  });
 
-// Test: still detects real rate_limit_error inside a user-role tool_result
-const f11 = tmpFile('{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"x","content":"{\\"type\\":\\"rate_limit_error\\",\\"message\\":\\"too many requests\\"}"}]}}\n');
-const r11 = scanFileTail(f11);
-assert(r11 !== null, 'still detects rate_limit_error inside tool_result content');
-cleanup(f11);
+  test('system-role message content parts are candidates', () => {
+    const entry = {
+      type: 'system',
+      message: { role: 'system', content: [{ type: 'text', text: "You're out of extra usage · resets 3am (Asia/Dhaka)" }] },
+    };
+    const result = classifyEntry(entry);
+    expect(result).not.toBeNull();
+    expect(result.via).toBe('prose');
+  });
 
-// Test: scans only newly appended bytes when startOffset is given
-const oldContent = '{"type":"system","message":"You\'re out of extra usage · resets 11pm (Asia/Dhaka)"}\n';
-const newContent = '{"type":"assistant","message":"hi"}\n';
-const f12 = tmpFile(oldContent + newContent);
-const r12 = scanFileTail(f12, 16384, oldContent.length);
-assert(r12 === null, 'startOffset skips already-seen historical rate-limit text');
-const r12b = scanFileTail(f12);
-assert(r12b !== null, 'tail-mode (no startOffset) still finds historical rate-limit text');
-cleanup(f12);
+  test('assistant-role message text parts are candidates', () => {
+    const entry = {
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'text', text: "You've hit your limit · resets 9pm (Asia/Dhaka)" }] },
+    };
+    const result = classifyEntry(entry);
+    expect(result).not.toBeNull();
+    expect(result.via).toBe('prose');
+  });
 
-console.log('\n=== isUserOriginatedEntry ===');
-assert(isUserOriginatedEntry({ type: 'last-prompt', lastPrompt: 'x' }) === true, 'last-prompt is user-originated');
-assert(isUserOriginatedEntry({ type: 'attachment', attachment: { type: 'hook_system_message', content: 'x' } }) === true, 'hook_system_message is user-originated');
-assert(isUserOriginatedEntry({ type: 'user', message: { role: 'user', content: 'hello' } }) === true, 'user with string content is user-originated');
-assert(isUserOriginatedEntry({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'hi' }] } }) === true, 'user with text content is user-originated');
-assert(isUserOriginatedEntry({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'x' }] } }) === false, 'user with only tool_result is NOT user-originated');
-assert(isUserOriginatedEntry({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'hi' }] } }) === false, 'assistant entry is not user-originated');
-assert(isUserOriginatedEntry(null) === false, 'null is not user-originated');
+  test('handles null and non-object entries', () => {
+    expect(classifyEntry(null)).toBeNull();
+    expect(classifyEntry('string')).toBeNull();
+  });
+});
 
-console.log('\n=== writeStatus ===');
+describe('scanFileTail', () => {
+  test('detects rate limit in JSONL', () => {
+    const f = tmpFile('{"type":"user","message":"hello"}\n{"type":"system","message":"You\'re out of extra usage · resets 11pm (Asia/Dhaka)"}\n');
+    const r = scanFileTail(f);
+    expect(r).not.toBeNull();
+    expect(r.timezone).toBe('Asia/Dhaka');
+    cleanup(f);
+  });
 
-// Test: writes status.json
-const ws1 = writeStatus({ message: 'test', reset_time: '2026-01-01T00:00:00Z', timezone: 'UTC' }, null);
-assert(ws1 === true, 'writes status.json successfully');
-assert(fs.existsSync(STATUS_FILE), 'status.json exists after write');
-const statusContent = JSON.parse(fs.readFileSync(STATUS_FILE, 'utf8'));
-assert(statusContent.detected === true, 'status.detected is true');
-assert(statusContent.detected_by === 'process_watcher', 'detected_by is process_watcher');
+  test('returns null for normal JSONL', () => {
+    const f = tmpFile('{"type":"user","message":"hello"}\n{"type":"assistant","message":"Hi there!"}\n');
+    expect(scanFileTail(f)).toBeNull();
+    cleanup(f);
+  });
 
-// Test: doesn't overwrite active detection
-const ws2 = writeStatus({ message: 'test2', reset_time: '2026-01-02T00:00:00Z', timezone: 'UTC' }, null);
-assert(ws2 === false, 'does not overwrite active detection');
-cleanup(STATUS_FILE);
+  test('detects nested rate limit in system-role content', () => {
+    const f = tmpFile('{"type":"system","message":{"role":"system","content":[{"type":"text","text":"You\'re out of extra usage · resets 3am (Asia/Dhaka)"}]}}\n');
+    expect(scanFileTail(f)).not.toBeNull();
+    cleanup(f);
+  });
 
-console.log('\n=== ProcessWatcher class ===');
+  test('handles empty file', () => {
+    const f = tmpFile('');
+    expect(scanFileTail(f)).toBeNull();
+    cleanup(f);
+  });
 
-const watcher = new ProcessWatcher({ debounceMs: 100 });
-assert(typeof watcher.start === 'function', 'has start method');
-assert(typeof watcher.stop === 'function', 'has stop method');
-assert(watcher._running === false, 'not running initially');
+  test('handles non-existent file', () => {
+    expect(scanFileTail('/nonexistent/file.jsonl')).toBeNull();
+  });
 
-// Don't actually start the watcher in tests (would need real project dirs)
+  test('detects rate limit at end of large file', () => {
+    let bigContent = '';
+    for (let i = 0; i < 1000; i++) {
+      bigContent += `{"type":"assistant","message":"Response ${i}"}\n`;
+    }
+    bigContent += '{"type":"system","message":"You\'re out of extra usage · resets 5am (Asia/Dhaka)"}\n';
+    const f = tmpFile(bigContent);
+    expect(scanFileTail(f)).not.toBeNull();
+    cleanup(f);
+  });
 
-console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);
-process.exit(failed > 0 ? 1 : 0);
+  test('ignores false positive conversation', () => {
+    const f = tmpFile('{"type":"assistant","message":"I will fix the rate limit hook detection issue"}\n');
+    expect(scanFileTail(f)).toBeNull();
+    cleanup(f);
+  });
+
+  test('ignores user-typed last-prompt that quotes rate-limit text', () => {
+    const f = tmpFile('{"type":"last-prompt","lastPrompt":"auto resume did not work. ⎿  You\'ve hit your limit · resets 10:29am (UTC)","sessionId":"abc"}\n');
+    expect(scanFileTail(f)).toBeNull();
+    cleanup(f);
+  });
+
+  test('ignores user message with plain text mentioning rate limit', () => {
+    const f = tmpFile('{"type":"user","message":{"role":"user","content":[{"type":"text","text":"You\'ve hit your limit, can you fix?"}]}}\n');
+    expect(scanFileTail(f)).toBeNull();
+    cleanup(f);
+  });
+
+  test('ignores hook_system_message attachment from auto-resume', () => {
+    const f = tmpFile('{"type":"attachment","attachment":{"type":"hook_system_message","hookName":"Stop","content":"⚠️  Rate limit detected! Auto-resume will retry at 1:59 PM (UTC)"}}\n');
+    expect(scanFileTail(f)).toBeNull();
+    cleanup(f);
+  });
+
+  test('still detects rate_limit_error inside tool_result content', () => {
+    const f = tmpFile('{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"x","content":"{\\"type\\":\\"rate_limit_error\\",\\"message\\":\\"too many requests\\"}"}]}}\n');
+    expect(scanFileTail(f)).not.toBeNull();
+    cleanup(f);
+  });
+
+  test('incident regression: tool_result file dump with fixture prose is NOT detected', () => {
+    const f = tmpFile(JSON.stringify(INCIDENT_TOOL_RESULT_ENTRY) + '\n');
+    expect(scanFileTail(f)).toBeNull();
+    cleanup(f);
+  });
+
+  test('genuine metadata event is detected with detected_via and TZ-correct reset', () => {
+    const f = tmpFile(JSON.stringify(GENUINE_METADATA_ENTRY) + '\n');
+    const r = scanFileTail(f);
+    expect(r).not.toBeNull();
+    expect(r.detected_via).toBe('metadata');
+    expect(r.timezone).toBe('Asia/Dhaka');
+    // 1am Asia/Dhaka (UTC+6) === 19:00 UTC.
+    const d = new Date(r.reset_time);
+    expect(d.getUTCHours()).toBe(19);
+    expect(d.getUTCMinutes()).toBe(0);
+    cleanup(f);
+  });
+
+  test('server-side 429 metadata event is NOT detected', () => {
+    const entry = {
+      ...GENUINE_METADATA_ENTRY,
+      message: { role: 'assistant', content: [{ type: 'text', text: SERVER_SIDE_429_TEXT }] },
+    };
+    const f = tmpFile(JSON.stringify(entry) + '\n');
+    expect(scanFileTail(f)).toBeNull();
+    cleanup(f);
+  });
+
+  test('prose match in a non-candidate field (cwd) is NOT detected', () => {
+    const f = tmpFile('{"type":"assistant","cwd":"/home/user/usage limit resets 4pm (Asia/Dhaka) demo","message":{"role":"assistant","content":[{"type":"text","text":"Working on it."}]}}\n');
+    expect(scanFileTail(f)).toBeNull();
+    cleanup(f);
+  });
+
+  test('prose detection reports detected_via prose', () => {
+    const f = tmpFile('{"type":"system","message":"You\'re out of extra usage · resets 11pm (Asia/Dhaka)"}\n');
+    const r = scanFileTail(f);
+    expect(r).not.toBeNull();
+    expect(r.detected_via).toBe('prose');
+    cleanup(f);
+  });
+
+  test('startOffset skips already-seen historical rate-limit text', () => {
+    const oldContent = '{"type":"system","message":"You\'re out of extra usage · resets 11pm (Asia/Dhaka)"}\n';
+    const newContent = '{"type":"assistant","message":"hi"}\n';
+    const f = tmpFile(oldContent + newContent);
+    expect(scanFileTail(f, 16384, oldContent.length)).toBeNull();
+    expect(scanFileTail(f)).not.toBeNull();
+    cleanup(f);
+  });
+});
+
+describe('isUserOriginatedEntry', () => {
+  test('last-prompt is user-originated', () => {
+    expect(isUserOriginatedEntry({ type: 'last-prompt', lastPrompt: 'x' })).toBe(true);
+  });
+  test('hook_system_message is user-originated', () => {
+    expect(isUserOriginatedEntry({ type: 'attachment', attachment: { type: 'hook_system_message', content: 'x' } })).toBe(true);
+  });
+  test('user with string content is user-originated', () => {
+    expect(isUserOriginatedEntry({ type: 'user', message: { role: 'user', content: 'hello' } })).toBe(true);
+  });
+  test('user with text content is user-originated', () => {
+    expect(isUserOriginatedEntry({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'hi' }] } })).toBe(true);
+  });
+  test('user with only tool_result is NOT user-originated', () => {
+    expect(isUserOriginatedEntry({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'x' }] } })).toBe(false);
+  });
+  test('assistant entry is not user-originated', () => {
+    expect(isUserOriginatedEntry({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'hi' }] } })).toBe(false);
+  });
+  test('null is not user-originated', () => {
+    expect(isUserOriginatedEntry(null)).toBe(false);
+  });
+});
+
+describe('writeStatus', () => {
+  beforeEach(() => {
+    cleanup(STATUS_FILE);
+  });
+
+  test('writes status.json with detected_by and detected_via', () => {
+    const ok = writeStatus({
+      message: 'test',
+      reset_time: '2026-01-01T00:00:00Z',
+      timezone: 'UTC',
+      detected_via: 'metadata',
+    }, null);
+    expect(ok).toBe(true);
+    expect(fs.existsSync(STATUS_FILE)).toBe(true);
+    const status = JSON.parse(fs.readFileSync(STATUS_FILE, 'utf8'));
+    expect(status.detected).toBe(true);
+    expect(status.detected_by).toBe('process_watcher');
+    expect(status.detected_via).toBe('metadata');
+    // Atomic write leaves no .tmp behind.
+    expect(fs.existsSync(STATUS_FILE + '.tmp')).toBe(false);
+  });
+
+  test('does not overwrite active detection', () => {
+    writeStatus({ message: 'test', reset_time: '2026-01-01T00:00:00Z', timezone: 'UTC' }, null);
+    const ok = writeStatus({ message: 'test2', reset_time: '2026-01-02T00:00:00Z', timezone: 'UTC' }, null);
+    expect(ok).toBe(false);
+  });
+});
+
+describe('ProcessWatcher class', () => {
+  test('exposes start/stop and starts idle', () => {
+    const watcher = new ProcessWatcher({ debounceMs: 100 });
+    expect(typeof watcher.start).toBe('function');
+    expect(typeof watcher.stop).toBe('function');
+    expect(watcher._running).toBe(false);
+    // Don't actually start the watcher in tests (would need real project dirs).
+  });
+});
